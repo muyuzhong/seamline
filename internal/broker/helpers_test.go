@@ -22,7 +22,6 @@ func closeBroker(t *testing.T, b *Broker) {
 	})
 }
 
-// fixedEpochs returns an epoch generator that yields the given epochs in order (repeating the last).
 func fixedEpochs(epochs ...string) func() string {
 	var mu sync.Mutex
 	i := 0
@@ -35,7 +34,6 @@ func fixedEpochs(epochs ...string) func() string {
 	}
 }
 
-// ev builds a publish request; payload is raw JSON ("" for none).
 func ev(eventType, payload string) model.PublishRequest {
 	req := model.PublishRequest{Type: eventType}
 	if payload != "" {
@@ -101,6 +99,27 @@ func mustInspect(t *testing.T, b *Broker, sessionID string) model.SessionMeta {
 	return snap.Meta
 }
 
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newTestClock(t time.Time) *testClock {
+	return &testClock{now: t}
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = t
+}
+
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
@@ -114,7 +133,6 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 
 var errInjectedStorage = errors.New("injected storage failure")
 
-// flakyStore injects Append failures and can block Append for one session.
 type flakyStore struct {
 	*hotwindow.MemoryStorage
 	failNextAppend atomic.Bool
@@ -124,7 +142,7 @@ type flakyStore struct {
 	releaseAppend chan struct{}
 }
 
-func (f *flakyStore) Append(ctx context.Context, id, eventType string, payload json.RawMessage, now time.Time) (model.Event, model.SessionMeta, error) {
+func (f *flakyStore) Append(ctx context.Context, id, eventType string, payload json.RawMessage) (model.Event, model.SessionMeta, error) {
 	if f.slowSessionID != "" && id == f.slowSessionID {
 		select {
 		case f.enteredAppend <- struct{}{}:
@@ -135,5 +153,5 @@ func (f *flakyStore) Append(ctx context.Context, id, eventType string, payload j
 	if f.failNextAppend.CompareAndSwap(true, false) {
 		return model.Event{}, model.SessionMeta{}, errInjectedStorage
 	}
-	return f.MemoryStorage.Append(ctx, id, eventType, payload, now)
+	return f.MemoryStorage.Append(ctx, id, eventType, payload)
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -52,9 +53,9 @@ func main() {
 	cfg := simConfig{
 		base:     strings.TrimRight(strings.TrimSpace(*serverURL), "/"),
 		session:  strings.TrimSpace(*sessionID),
-		runID:    defaultString(strings.TrimSpace(*runID), newRunID()),
+		runID:    cmp.Or(strings.TrimSpace(*runID), newRunID()),
 		prompt:   *prompt,
-		text:     defaultString(*text, defaultSimText),
+		text:     cmp.Or(*text, defaultSimText),
 		tools:    max(*tools, 0),
 		delay:    *delay,
 		attempts: max(*attempts, 1),
@@ -72,14 +73,7 @@ func main() {
 		logger.Error("simulation failed", "run_id", cfg.runID, "error", err)
 		os.Exit(1)
 	}
-	logger.Info("run finished", "run_id", cfg.runID, "seamline_cursor", fmt.Sprintf("%s:%d", last.Epoch, last.Seq))
-}
-
-func defaultString(val, fallback string) string {
-	if val == "" {
-		return fallback
-	}
-	return val
+	logger.Info("run finished", "run_id", cfg.runID, "seamline_cursor", last.Cursor().String())
 }
 
 func newRunID() string {
@@ -90,12 +84,9 @@ func newRunID() string {
 	return "run_" + hex.EncodeToString(b[:])
 }
 
-// runSimulation publishes one run: run_started, the user message, interleaved assistant_delta and
-// tool_call_delta events, and run_finished. On failure it ends the run with run_failed or
-// run_interrupted so the session does not wait for the idle timeout.
 func runSimulation(ctx context.Context, cfg simConfig, logger *slog.Logger) (model.PublishResult, error) {
 	client := &http.Client{Timeout: 10 * time.Second}
-	pub := &publisher{client: client, endpoint: eventsURL(cfg.base, cfg.session), runID: cfg.runID, attempts: cfg.attempts}
+	pub := &publisher{client: client, endpoint: fmt.Sprintf("%s/v1/sessions/%s/events", cfg.base, url.PathEscape(cfg.session)), runID: cfg.runID, attempts: cfg.attempts}
 
 	if _, err := pub.publish(ctx, model.TypeRunStarted, map[string]string{"run_id": cfg.runID}); err != nil {
 		return model.PublishResult{}, err
@@ -127,8 +118,6 @@ func streamRun(ctx context.Context, pub *publisher, chunks []string, toolArgs []
 	return nil
 }
 
-// publishRound publishes the i-th text chunk and the i-th argument chunk of every tool call, so
-// several logical streams interleave inside the single event sequence.
 func publishRound(ctx context.Context, pub *publisher, i int, chunks []string, toolArgs [][]string) error {
 	if i < len(chunks) {
 		if _, err := pub.publish(ctx, "assistant_delta", map[string]string{"text": chunks[i]}); err != nil {
@@ -170,16 +159,11 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func eventsURL(base, sessionID string) string {
-	return fmt.Sprintf("%s/v1/sessions/%s/events", base, url.PathEscape(sessionID))
-}
-
 func chunkText(text string) []string {
 	runes := []rune(text)
 	if len(runes) == 0 {
 		return []string{""}
 	}
-	// For short strings, slice into 2-rune tokens so mid-stream disconnect tests have plenty of chunks.
 	if len(runes) <= 120 {
 		return chunkFixedRunes(runes, 2)
 	}
@@ -200,7 +184,9 @@ func chunkNaturalTokens(runes []rune, maxBytes int) []string {
 	var cur strings.Builder
 	for i, r := range runes {
 		cur.WriteRune(r)
-		if shouldFlushSimChunk(runes, i, cur.Len(), maxBytes) {
+		space := unicode.IsSpace(r)
+		wordEnd := space && i+1 < len(runes) && !unicode.IsSpace(runes[i+1])
+		if wordEnd || (!space && cur.Len() >= maxBytes) {
 			chunks = append(chunks, cur.String())
 			cur.Reset()
 		}
@@ -209,11 +195,4 @@ func chunkNaturalTokens(runes []rune, maxBytes int) []string {
 		chunks = append(chunks, cur.String())
 	}
 	return chunks
-}
-
-func shouldFlushSimChunk(runes []rune, idx, curLen, maxBytes int) bool {
-	if unicode.IsSpace(runes[idx]) {
-		return idx+1 < len(runes) && !unicode.IsSpace(runes[idx+1])
-	}
-	return curLen >= maxBytes
 }

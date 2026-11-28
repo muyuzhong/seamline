@@ -13,25 +13,20 @@ import (
 	"github.com/muyuzhong/seamline/internal/model"
 )
 
-// Option configures a MemoryStorage.
 type Option func(*MemoryStorage)
 
-// WithRetention overrides the default retention limits.
 func WithRetention(r Retention) Option {
 	return func(m *MemoryStorage) { m.retention = r.normalized() }
 }
 
-// WithClock overrides the wall clock used for stream idle tracking (tests).
 func WithClock(clock func() time.Time) Option {
 	return func(m *MemoryStorage) { m.clock = clock }
 }
 
-// WithEpochSource overrides the generator of new stream epochs (tests).
 func WithEpochSource(next func() string) Option {
 	return func(m *MemoryStorage) { m.newEpoch = next }
 }
 
-// MemoryStorage is the default zero-dependency Storage.
 type MemoryStorage struct {
 	mu        sync.RWMutex
 	streams   map[string]*stream
@@ -77,19 +72,17 @@ func (m *MemoryStorage) EnsureStream(ctx context.Context, sessionID string) (mod
 	if err := checkArgs(ctx, sessionID); err != nil {
 		return model.SessionMeta{}, err
 	}
-	now := m.clock()
-
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	now := m.clock()
 	s, ok := m.streams[sessionID]
 	if !ok {
-		created := now.UTC()
-		s = &stream{epoch: m.newEpoch(), state: model.StateIdle, createdAt: created, updatedAt: created}
+		s = newStream(m.newEpoch(), now, m.retention)
 		m.streams[sessionID] = s
 	}
-	s.touchedAt = now
-	return s.info(sessionID), nil
+	s.touch(now)
+	return s.meta(sessionID), nil
 }
 
 func (m *MemoryStorage) Stream(ctx context.Context, sessionID string) (model.SessionMeta, bool, error) {
@@ -103,15 +96,13 @@ func (m *MemoryStorage) Stream(ctx context.Context, sessionID string) (model.Ses
 	if !ok {
 		return model.SessionMeta{}, false, nil
 	}
-	return s.info(sessionID), true, nil
+	return s.meta(sessionID), true, nil
 }
 
-func (m *MemoryStorage) Append(ctx context.Context, sessionID, eventType string, payload json.RawMessage, now time.Time) (model.Event, model.SessionMeta, error) {
+func (m *MemoryStorage) Append(ctx context.Context, sessionID, eventType string, payload json.RawMessage) (model.Event, model.SessionMeta, error) {
 	if err := checkArgs(ctx, sessionID); err != nil {
 		return model.Event{}, model.SessionMeta{}, err
 	}
-	touched := m.clock()
-
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -119,13 +110,11 @@ func (m *MemoryStorage) Append(ctx context.Context, sessionID, eventType string,
 	if !ok {
 		return model.Event{}, model.SessionMeta{}, ErrStreamNotFound
 	}
-	ev, err := s.appendEvent(eventType, payload, now, m.retention)
+	ev, err := s.append(eventType, payload, m.clock())
 	if err != nil {
 		return model.Event{}, model.SessionMeta{}, err
 	}
-	s.touchedAt = touched
-	s.evict(now, m.retention)
-	return ev, s.info(sessionID), nil
+	return ev, s.meta(sessionID), nil
 }
 
 func (m *MemoryStorage) ReadAfter(ctx context.Context, sessionID string, afterSeq uint64) ([]model.Event, model.SessionMeta, error) {
@@ -139,41 +128,39 @@ func (m *MemoryStorage) ReadAfter(ctx context.Context, sessionID string, afterSe
 	if !ok {
 		return nil, model.SessionMeta{}, ErrStreamNotFound
 	}
-	idx := sort.Search(len(s.events), func(i int) bool {
-		return s.events[i].Seq > afterSeq
-	})
-	// Stored events are immutable (Append keeps a private payload copy), so readers share them.
-	out := append([]model.Event(nil), s.events[idx:]...)
-	return out, s.info(sessionID), nil
+	return s.after(afterSeq), s.meta(sessionID), nil
 }
 
-func (m *MemoryStorage) Touch(ctx context.Context, sessionID string) error {
-	if err := checkArgs(ctx, sessionID); err != nil {
-		return err
-	}
-	now := m.clock()
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if s, ok := m.streams[sessionID]; ok {
-		s.touchedAt = now
-	}
-	return nil
-}
-
-func (m *MemoryStorage) Sweep(ctx context.Context, now time.Time) error {
+func (m *MemoryStorage) Touch(ctx context.Context, sessionIDs ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	now := m.clock()
+	for _, id := range sessionIDs {
+		if s, ok := m.streams[id]; ok {
+			s.touch(now)
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStorage) Sweep(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := m.clock()
 	for id, s := range m.streams {
-		if now.Sub(s.touchedAt) > m.retention.MetaTTL {
+		if s.expired(now) {
 			delete(m.streams, id)
 			continue
 		}
-		s.evict(now, m.retention)
+		s.evict(now)
 	}
 	return nil
 }
@@ -185,7 +172,7 @@ func (m *MemoryStorage) List(ctx context.Context) ([]model.SessionMeta, error) {
 	m.mu.RLock()
 	out := make([]model.SessionMeta, 0, len(m.streams))
 	for id, s := range m.streams {
-		out = append(out, s.info(id))
+		out = append(out, s.meta(id))
 	}
 	m.mu.RUnlock()
 

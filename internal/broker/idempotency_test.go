@@ -17,7 +17,7 @@ func TestIdempotencyKey(t *testing.T) {
 	closeBroker(t, b)
 	const sid = "idem"
 
-	sub, err := b.Subscribe(ctx, sid, 0, "")
+	sub, err := b.Subscribe(ctx, sid, model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -42,7 +42,6 @@ func TestIdempotencyKey(t *testing.T) {
 		}
 	}
 
-	// A key is only remembered after the event is committed.
 	st.failNextAppend.Store(true)
 	if _, err := b.Publish(ctx, sid, keyed("k3")); !errors.Is(err, errInjectedStorage) {
 		t.Fatalf("want injected failure, got %v", err)

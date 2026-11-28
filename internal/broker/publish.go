@@ -9,11 +9,44 @@ import (
 	"github.com/muyuzhong/seamline/internal/model"
 )
 
+type idemEntry struct {
+	seq       uint64
+	expiresAt time.Time
+}
+
+type idemIndex struct {
+	window  time.Duration
+	seqs    map[string]idemEntry
+	pruneAt time.Time
+}
+
+func (x *idemIndex) lookup(key string, now time.Time) (uint64, bool) {
+	e, ok := x.seqs[key]
+	return e.seq, ok && now.Before(e.expiresAt)
+}
+
+func (x *idemIndex) remember(key string, seq uint64, now time.Time) {
+	if key == "" {
+		return
+	}
+	if x.seqs == nil {
+		x.seqs = make(map[string]idemEntry)
+	}
+	if !now.Before(x.pruneAt) {
+		for k, e := range x.seqs {
+			if !now.Before(e.expiresAt) {
+				delete(x.seqs, k)
+			}
+		}
+		x.pruneAt = now.Add(x.window)
+	}
+	x.seqs[key] = idemEntry{seq: seq, expiresAt: now.Add(x.window)}
+}
+
 func hasJSON(raw json.RawMessage) bool {
 	return len(bytes.TrimSpace(raw)) > 0
 }
 
-// payloadOrNil returns raw, or nil when it is empty or whitespace. Storage keeps its own copy.
 func payloadOrNil(raw json.RawMessage) json.RawMessage {
 	if !hasJSON(raw) {
 		return nil
@@ -31,8 +64,6 @@ func (b *Broker) validatePublishRequest(sessionID string, req model.PublishReque
 	return nil
 }
 
-// Publish assigns the next seq of the session to an opaque event, commits it to storage together
-// with the run bookkeeping, and fans it out.
 func (b *Broker) Publish(ctx context.Context, sessionID string, req model.PublishRequest) (model.PublishResult, error) {
 	if err := b.checkOpen(ctx); err != nil {
 		return model.PublishResult{}, err
@@ -40,7 +71,6 @@ func (b *Broker) Publish(ctx context.Context, sessionID string, req model.Publis
 	if err := b.validatePublishRequest(sessionID, req); err != nil {
 		return model.PublishResult{}, err
 	}
-
 	actor, err := b.acquireActor(ctx, sessionID)
 	if err != nil {
 		return model.PublishResult{}, err
@@ -52,51 +82,18 @@ func (b *Broker) Publish(ctx context.Context, sessionID string, req model.Publis
 	if err := b.checkOpen(ctx); err != nil {
 		return model.PublishResult{}, err
 	}
+	return actor.publishLocked(ctx, req, time.Now())
+}
 
-	now := time.Now().UTC()
-	actor.touch()
-	if e, ok := actor.idempotent[req.IdempotencyKey]; ok && now.Before(e.expiresAt) {
-		return model.PublishResult{Epoch: actor.epoch, Seq: e.seq, Deduplicated: true}, nil
+func (a *sessionActor) publishLocked(ctx context.Context, req model.PublishRequest, now time.Time) (model.PublishResult, error) {
+	a.touch()
+	if seq, ok := a.idem.lookup(req.IdempotencyKey, now); ok {
+		return model.PublishResult{Epoch: a.epoch, Seq: seq, Deduplicated: true}, nil
 	}
-	ev, err := b.appendLocked(ctx, actor, req.Type, payloadOrNil(req.Payload), now)
+	ev, err := a.appendLocked(ctx, req.Type, payloadOrNil(req.Payload))
 	if err != nil {
 		return model.PublishResult{}, err
 	}
-	if req.IdempotencyKey != "" {
-		b.rememberKeyLocked(actor, req.IdempotencyKey, ev.Seq, now)
-	}
+	a.idem.remember(req.IdempotencyKey, ev.Seq, now)
 	return model.PublishResult{Epoch: ev.Epoch, Seq: ev.Seq}, nil
-}
-
-// rememberKeyLocked records the seq a key committed for IdempotencyWindow. Expired keys are swept
-// at most once per window, and a session that never sends keys never allocates the map.
-func (b *Broker) rememberKeyLocked(actor *sessionActor, key string, seq uint64, now time.Time) {
-	if actor.idempotent == nil {
-		actor.idempotent = make(map[string]idemEntry)
-	}
-	if !now.Before(actor.idemPruneAt) {
-		for k, e := range actor.idempotent {
-			if !now.Before(e.expiresAt) {
-				delete(actor.idempotent, k)
-			}
-		}
-		actor.idemPruneAt = now.Add(b.cfg.IdempotencyWindow)
-	}
-	actor.idempotent[key] = idemEntry{seq: seq, expiresAt: now.Add(b.cfg.IdempotencyWindow)}
-}
-
-// appendLocked commits the next event of the actor's session; storage assigns its seq and moves
-// the run state. Only once Append succeeded does the actor mirror the new seq and run pin and fan
-// the event out, so a failed append changes nothing.
-func (b *Broker) appendLocked(ctx context.Context, actor *sessionActor, eventType string, payload json.RawMessage, now time.Time) (model.Event, error) {
-	ev, info, err := b.store.Append(ctx, actor.sessionID, eventType, payload, now)
-	if err != nil {
-		return model.Event{}, err
-	}
-	actor.latestSeq, actor.activeRunStartSeq = ev.Seq, info.ActiveRunStartSeq
-	if info.ActiveRunStartSeq != 0 {
-		actor.runActiveAt = now
-	}
-	actor.fanOutLocked(eventDelivery(ev))
-	return ev, nil
 }

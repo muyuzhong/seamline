@@ -18,7 +18,7 @@ type resetCase struct {
 	epoch      string
 	seq        uint64
 	wantReason string
-	wantFirst  uint64 // first replayed seq (0 = none)
+	wantFirst  uint64
 }
 
 func TestCursorResetReasons(t *testing.T) {
@@ -34,7 +34,7 @@ func TestCursorResetReasons(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		mustPublish(t, b, sid, ev("msg", textPayload(strings.Repeat("x", 300))))
 	}
-	// History keeps seqs 4 and 5; an active run then starts at 6.
+
 	mustPublish(t, b, sid, ev(model.TypeRunStarted, ""))
 	mustPublish(t, b, sid, ev("assistant_delta", textPayload("partial")))
 
@@ -51,7 +51,7 @@ func TestCursorResetReasons(t *testing.T) {
 	}
 	subs := make([]*Subscription, len(cases))
 	for i, tc := range cases {
-		sub, err := b.Subscribe(ctx, sid, tc.seq, tc.epoch)
+		sub, err := b.Subscribe(ctx, sid, model.Cursor{Epoch: tc.epoch, Seq: tc.seq})
 		if err != nil {
 			t.Fatalf("%s: Subscribe: %v", tc.name, err)
 		}
@@ -90,7 +90,6 @@ func checkResetPrefix(t *testing.T, tc resetCase, sub *Subscription) {
 	}
 }
 
-// gappyStore loses one event on reads, simulating history that disappears under a replay.
 type gappyStore struct {
 	*hotwindow.MemoryStorage
 	dropSeq atomic.Uint64
@@ -119,7 +118,7 @@ func TestReplayGapEndsWithInsufficientState(t *testing.T) {
 			}
 			st.dropSeq.Store(drop)
 
-			sub, err := b.Subscribe(context.Background(), "gap", 0, "")
+			sub, err := b.Subscribe(context.Background(), "gap", model.Cursor{})
 			if err != nil {
 				t.Fatalf("Subscribe: %v", err)
 			}

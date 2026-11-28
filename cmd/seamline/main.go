@@ -16,12 +16,17 @@ import (
 	"github.com/muyuzhong/seamline/internal/server"
 )
 
+const (
+	readHeaderTimeout = 10 * time.Second
+	shutdownTimeout   = 5 * time.Second
+)
+
 func main() {
 	var (
 		addr      = flag.String("addr", ":8080", "HTTP listen address")
-		subBuffer = flag.Int("sub-buffer", 128, "per-subscriber live event channel buffer size")
-		idleTTL   = flag.Duration("idle-ttl", 30*time.Minute, "idle session actor eviction TTL")
-		keepalive = flag.Duration("keepalive", 15*time.Second, "SSE keepalive comment interval")
+		subBuffer = flag.Int("sub-buffer", broker.DefaultSubscriberBufferSize, "per-subscriber live event channel buffer size")
+		idleTTL   = flag.Duration("idle-ttl", broker.DefaultIdleSessionTTL, "idle session actor eviction TTL")
+		keepalive = flag.Duration("keepalive", server.DefaultKeepaliveInterval, "SSE keepalive comment interval")
 
 		maxEventBytes  = flag.Int("max-event-bytes", broker.DefaultMaxEventBytes, "maximum payload bytes of one published event")
 		runIdleTimeout = flag.Duration("run-idle-timeout", broker.DefaultActiveRunIdleTimeout, "end an active run with run_failed after this long without events")
@@ -56,7 +61,7 @@ func main() {
 	httpServer := &http.Server{
 		Addr:              *addr,
 		Handler:           httpHandler,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: readHeaderTimeout,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -85,10 +90,10 @@ func main() {
 		}
 	case <-ctx.Done():
 		logger.Info("shutting down seamline server...")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 
-		// Close broker first so active SSE handlers unblock and exit promptly during httpServer.Shutdown.
+		// Close the broker first so open SSE handlers return before Shutdown waits on them.
 		if err := brk.Close(); err != nil {
 			logger.Error("broker close error", "error", err)
 		}
