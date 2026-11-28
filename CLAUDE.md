@@ -11,6 +11,6 @@ Read **[`AGENTS.md`](AGENTS.md)** first — it is the canonical repository instr
 | Format Go files | `make fmt` |
 | Run race-enabled test suite (`-count=2`) | `make test-race` |
 | Build static CLI binaries (`CGO_ENABLED=0`) | `make build` |
-| Launch Seamline server + F5 Live Playground on `:8080` | `make run-demo` |
+| Launch Seamline server on `:8080` | `make run` |
 
 For subsystem contracts read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); for design decisions and Phase 2b/3 evolution read [`docs/DESIGN_V2.md`](docs/DESIGN_V2.md).

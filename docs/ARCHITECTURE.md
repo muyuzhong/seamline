@@ -128,7 +128,7 @@ Because the active run is pinned, `EarliestSeq <= active_run_start_seq` holds wh
   Broker.mu (b.mu)
          │
          ▼
-  sessionActor.mu (actor.mu)      handler.demoMu (server layer only)
+  sessionActor.mu (actor.mu)
          │
          ▼
   subState.errMu (sub.errMu)      MemoryStorage.mu (leaf inside Storage calls)
@@ -184,7 +184,6 @@ Errors are `{"error": "...", "code": "..."}`.
 | :--- | :--- | :--- |
 | `400` | `invalid_request` | empty `type`, invalid JSON, malformed cursor |
 | `404` | `not_found` | unknown session on `GET /v1/sessions/{id}` |
-| `409` | `conflict` | demo simulate: a run is already active, or a demo simulation is already running |
 | `413` | `event_too_large` | payload over `MaxEventBytes` or body over the request limit |
 | `413` | `active_run_quota_exceeded` | active run over `MaxActiveRunBytes` |
 | `500` | `internal_error` | unexpected storage error |

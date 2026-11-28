@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/muyuzhong/seamline/internal/broker"
@@ -25,16 +24,12 @@ const publishEnvelopeBytes = 16 << 10
 // Config configures the Seamline HTTP/SSE transport layer.
 type Config struct {
 	KeepaliveInterval time.Duration
-	EnableDemo        bool
 }
 
 type handler struct {
 	broker            *broker.Broker
 	keepaliveInterval time.Duration
 	maxPublishBody    int64
-
-	demoMu      sync.Mutex
-	activeDemos map[string]struct{}
 }
 
 // NewHandler constructs an http.Handler serving the Seamline REST + resumable SSE API.
@@ -48,7 +43,6 @@ func NewHandler(b *broker.Broker, cfg Config) http.Handler {
 		broker:            b,
 		keepaliveInterval: keepalive,
 		maxPublishBody:    int64(b.MaxEventBytes()) + publishEnvelopeBytes,
-		activeDemos:       make(map[string]struct{}),
 	}
 
 	mux := http.NewServeMux()
@@ -58,11 +52,6 @@ func NewHandler(b *broker.Broker, cfg Config) http.Handler {
 	mux.HandleFunc("GET /v1/sessions/{id}", h.handleInspectSession)
 	mux.HandleFunc("POST /v1/sessions/{id}/events", h.handlePublishEvent)
 	mux.HandleFunc("GET /v1/sessions/{id}/stream", h.handleStream)
-
-	if cfg.EnableDemo {
-		mux.HandleFunc("GET /{$}", h.handleDemoIndex)
-		mux.HandleFunc("POST /v1/demo/simulate", h.handleDemoSimulate)
-	}
 
 	return withCORS(mux)
 }
