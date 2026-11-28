@@ -419,7 +419,7 @@ func TestActiveRunQuotaAnswers413(t *testing.T) {
 }
 
 func TestErrorStatusMappingAndRESTEndpoints(t *testing.T) {
-	_, srv := newTestEnv(t, "err999", broker.Config{InstanceID: "inst-err999", MaxEventBytes: 1024}, server.Config{EnableDemo: true})
+	_, srv := newTestEnv(t, "err999", broker.Config{InstanceID: "inst-err999", MaxEventBytes: 1024}, server.Config{})
 	api := srv.URL + "/v1/sessions"
 
 	var health map[string]string
@@ -460,32 +460,6 @@ func TestErrorStatusMappingAndRESTEndpoints(t *testing.T) {
 	}
 
 	_ = doGet(t, api+"/s-err/stream", http.StatusBadRequest, map[string]string{"Last-Event-ID": "not-a-valid-cursor"})
-
-	page := doGet(t, srv.URL+"/", http.StatusOK, nil)
-	if !strings.Contains(page, "Seamline Live Playground") {
-		t.Fatalf("GET / must serve the playground")
-	}
-	if strings.Contains(page, "innerHTML") {
-		t.Fatalf("playground HTML must not use innerHTML")
-	}
-
-	var sim struct {
-		Chunks int `json:"chunks"`
-	}
-	doPostJSON(t, srv.URL+"/v1/demo/simulate", map[string]any{"session_id": "sim-test", "delay_ms": 1}, http.StatusAccepted, &sim)
-	wantLatest := uint64(sim.Chunks + 3) // run_started + user_message + chunks + run_finished
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var snap model.SessionSnapshot
-		doGetJSON(t, api+"/sim-test", http.StatusOK, &snap)
-		if snap.Meta.State == model.StateCompleted && snap.Meta.LatestSeq == wantLatest {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("simulated run did not finish: %+v (want latest_seq %d)", snap.Meta, wantLatest)
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
 }
 
 type stallResponseWriter struct {

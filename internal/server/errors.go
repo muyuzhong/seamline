@@ -12,7 +12,6 @@ import (
 const (
 	codeInvalidRequest         = "invalid_request"
 	codeNotFound               = "not_found"
-	codeConflict               = "conflict"
 	codeEventTooLarge          = "event_too_large"
 	codeActiveRunQuotaExceeded = "active_run_quota_exceeded"
 	codeBrokerClosed           = "broker_closed"

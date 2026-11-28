@@ -19,7 +19,6 @@ import (
 func main() {
 	var (
 		addr      = flag.String("addr", ":8080", "HTTP listen address")
-		demo      = flag.Bool("demo", true, "enable embedded F5 live playground at / and /v1/demo/simulate")
 		subBuffer = flag.Int("sub-buffer", 128, "per-subscriber live event channel buffer size")
 		idleTTL   = flag.Duration("idle-ttl", 30*time.Minute, "idle session actor eviction TTL")
 		keepalive = flag.Duration("keepalive", 15*time.Second, "SSE keepalive comment interval")
@@ -52,7 +51,6 @@ func main() {
 
 	httpHandler := server.NewHandler(brk, server.Config{
 		KeepaliveInterval: *keepalive,
-		EnableDemo:        *demo,
 	})
 
 	httpServer := &http.Server{
@@ -69,7 +67,6 @@ func main() {
 		logger.Info("seamline server listening",
 			"addr", *addr,
 			"instance_id", brk.InstanceID(),
-			"demo", *demo,
 			"sub_buffer", *subBuffer,
 			"idle_ttl", idleTTL.String(),
 		)

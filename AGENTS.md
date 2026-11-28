@@ -13,7 +13,7 @@ This file is the **single source of truth** for AI coding agents (Claude Code, C
 - `internal/model/`: Domain and wire types shared by every layer.
 - `internal/hotwindow/`: The hot-window `Storage` interface (shaped for Redis) and the in-memory `MemoryStorage`: seq allocation, the run state machine, retention and byte quotas.
 - `internal/broker/`: Per-session actors: publish and fan-out, subscriptions with cursor classification and catch-up replay, idle run sealing, idempotency keys and the sweeper.
-- `internal/server/`: REST + W3C SSE transport, error codes and the embedded F5 Live Playground.
+- `internal/server/`: REST + W3C SSE transport and error codes.
 - `docs/ARCHITECTURE.md`: Specification of the implemented data plane, down to files and internal functions: event model, hot window, commit consistency, zero-gap handoff proof sketch, lock hierarchy and SSE wire protocol.
 - `docs/DESIGN_V2.md`: **Authoritative Phase 2 / Phase 3 blueprint** — payload-opaque **pure monotonic event cursor (`<epoch>:<seq>`)**, per-session `epoch` + `MetaTTL`, pinned active-run byte ring buffer (`active_run_start_seq` + three-tier byte quotas), `idempotency_key`, `seamline_cursor` DB alignment, `event: cursor_reset`, and stateful Agent session control plane.
 
@@ -29,7 +29,7 @@ Consult the corresponding specification **before** modifying that subsystem:
 | The publish path, run state, idle sealing, or `Storage` | [Commit & Failure Consistency](docs/ARCHITECTURE.md#4-commit--failure-consistency-model) |
 | Subscriptions, `Last-Event-ID`, or cursor handling | [Zero-Gap Catch-Up to Live Handoff](docs/ARCHITECTURE.md#5-catch-up-to-live-tailing-zero-gap-proof-sketch) |
 | Locks, actor lifetime, or the sweeper | [Concurrency, Lock Hierarchy & Pinning](docs/ARCHITECTURE.md#6-concurrency-lock-hierarchy--actor-pinning-model) |
-| `internal/server/`, SSE frames, CORS, or the Playground UI | [SSE Wire Protocol Specification](docs/ARCHITECTURE.md#7-sse-wire-protocol-specification) |
+| `internal/server/`, SSE frames, or CORS | [SSE Wire Protocol Specification](docs/ARCHITECTURE.md#7-sse-wire-protocol-specification) |
 | Linter rules, Makefile targets, or GitHub Actions CI | [`Makefile`](Makefile), [`.golangci.yml`](.golangci.yml), [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
 
 ---
@@ -82,12 +82,11 @@ Every change to Seamline **must** preserve the invariants below. When a change i
 - Classify the cursor before any frame is sent: no cursor → fresh subscription (whole window, no reset); other epoch or a bare seq → `epoch_mismatch`; seq beyond the snapshot → `cursor_ahead`; next seq already evicted → `cursor_expired`. Never silently reset a cursor.
 - `cursor_reset` is sent at most once and only as the first frame; the retained window and live events follow on the same connection. A hole in the replay ends the subscription with `stream_error` `insufficient_state`, never a silent skip.
 
-### 5. Non-Blocking Fan-Out, SSE Wire Protocol & Playground XSS Safety
+### 5. Non-Blocking Fan-Out & SSE Wire Protocol
 - **Non-blocking publish:** fan-out never blocks; a stalled reader is evicted (`slow_subscriber`) without delaying producers or other subscribers.
 - **Cursor placement:** every business event frame is `id: <epoch>:<seq>` + `data: <Event JSON>` with **no `event:` line** (EventSource `message`), so producer event types can never collide with control frame names. Control frames `event: cursor_reset` (flat `model.CursorReset` JSON) and `event: stream_error` carry **no** `id:`.
 - **Terminal errors:** emit `event: stream_error` (never `event: error`, which collides with `EventSource`'s network `error` event) with `{"error":"slow_subscriber"}` or `{"error":"insufficient_state"}`. Native `EventSource` clients keep the instance open so the browser reconnects with `Last-Event-ID`; a new `EventSource` passes `?after_seq=<epoch>:<seq>`.
 - **Single CORS & shutdown path:** set CORS headers in one place. On shutdown close the broker **once** and **before** the HTTP server.
-- **DOM XSS prevention:** in `demo.html` (and any future web UI) render session IDs, payloads and URL parameters only via `document.createElement`, `textContent` and `replaceChildren`—**never** `innerHTML`.
 
 ### 6. Readability & Cognitive Complexity (`gocognit <= 15`)
 - **Hard complexity ceiling (`gocognit <= 15`):** every non-test Go function across `cmd/` and `internal/` keeps cognitive complexity `<= 15` (enforced in CI via `.golangci.yml`).

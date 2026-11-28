@@ -67,15 +67,21 @@ data: {"error":"slow_subscriber"}
 
 Requirements: **Go 1.23+** (standard library only).
 
-### 1. Start the server and the F5 Live Playground
+### 1. Start the server
 
 ```bash
-go run ./cmd/seamline --addr :8080 --demo=true    # or: make run-demo
+go run ./cmd/seamline --addr :8080    # or: make run
 ```
 
-Open **http://localhost:8080**, click **Start a Simulated Run**, then press **F5**, use **Drop 1.2s & Resume** on Client B, or **Resume with Stale Epoch** to see a `cursor_reset`.
+### 2. Subscribe & stream a simulated run
 
-### 2. Stream a run from the CLI worker
+Open an SSE stream in another terminal (try stopping it mid-run and reconnecting with `Last-Event-ID`):
+
+```bash
+curl -N http://localhost:8080/v1/sessions/demo-1/stream
+```
+
+Then publish a simulated run from the CLI worker:
 
 ```bash
 go run ./cmd/simworker --server http://localhost:8080 --session demo-1 --delay 30ms --tools 2
@@ -116,8 +122,6 @@ curl -N -H 'Last-Event-ID: <epoch>:2' http://localhost:8080/v1/sessions/chat-42/
 | `GET /v1/sessions/{id}` | Inspect one session (`200` / `404`). |
 | `POST /v1/sessions/{id}/events` | Publish `{"type","payload","idempotency_key"}` → `{"epoch","seq","deduplicated"}`. `400` invalid, `413` `event_too_large` / `active_run_quota_exceeded`. |
 | `GET /v1/sessions/{id}/stream` | Resumable SSE (`Last-Event-ID` header or `?after_seq=<epoch>:<seq>`). |
-| `GET /` | Embedded Playground (`--demo=true`). |
-| `POST /v1/demo/simulate` | Start a simulated run for the Playground (`--demo=true`). |
 
 Server flags for the hot window: `--max-event-bytes`, `--max-active-run-bytes`, `--max-history-bytes`, `--history-ttl`, `--run-idle-timeout`, `--meta-ttl`.
 

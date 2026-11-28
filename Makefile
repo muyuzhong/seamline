@@ -5,7 +5,7 @@ GOLANGCI_LINT_VERSION := $(shell tr -d '[:space:]' < .golangci-lint-version 2>/d
 
 .DEFAULT_GOAL := help
 
-.PHONY: help fmt fmt-check vet lint complexity install-lint test test-race build run-demo check clean
+.PHONY: help fmt fmt-check vet lint complexity install-lint test test-race build run check clean
 
 help: ## Show available Makefile targets
 	@echo "Seamline — Resumable AI Stream Broker"
@@ -56,8 +56,8 @@ build: ## Build static seamline and simworker binaries (CGO_ENABLED=0) into ./bi
 	CGO_ENABLED=0 $(GO) build -trimpath -o $(BIN_DIR)/seamline ./cmd/seamline
 	CGO_ENABLED=0 $(GO) build -trimpath -o $(BIN_DIR)/simworker ./cmd/simworker
 
-run-demo: ## Start Seamline server with embedded F5 Live Playground on :8080
-	$(GO) run ./cmd/seamline --addr :8080 --demo=true
+run: ## Start Seamline server on :8080
+	$(GO) run ./cmd/seamline --addr :8080
 
 check: fmt-check vet test-race ## Run mandatory pre-PR verification gate (fmt-check + vet + test-race)
 
