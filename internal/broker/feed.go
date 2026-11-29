@@ -15,7 +15,7 @@ type feed struct {
 	commit      commitFunc
 	read        readFunc
 	earliest    func(model.SessionMeta) uint64
-	head        uint64
+	latest      func(model.SessionMeta) uint64
 	idem        idemIndex
 	subscribers map[*subscriber]struct{}
 }
@@ -26,12 +26,12 @@ func eventFeed(a *sessionActor) *feed { return &a.events }
 
 func commandFeed(a *sessionActor) *feed { return &a.commands }
 
-func newFeed(commit commitFunc, read readFunc, earliest func(model.SessionMeta) uint64, head uint64, idemWindow time.Duration) feed {
+func newFeed(commit commitFunc, read readFunc, earliest, latest func(model.SessionMeta) uint64, idemWindow time.Duration) feed {
 	return feed{
 		commit:      commit,
 		read:        read,
 		earliest:    earliest,
-		head:        head,
+		latest:      latest,
 		idem:        idemIndex{window: idemWindow},
 		subscribers: make(map[*subscriber]struct{}),
 	}

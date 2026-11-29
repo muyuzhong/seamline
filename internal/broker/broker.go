@@ -22,6 +22,7 @@ var (
 	ErrActiveRunExists        = hotwindow.ErrActiveRunExists
 	ErrNoActiveRun            = hotwindow.ErrNoActiveRun
 	ErrRunMismatch            = hotwindow.ErrRunMismatch
+	ErrApprovalNotPending     = hotwindow.ErrApprovalNotPending
 	ErrBrokerClosed           = errors.New("broker closed")
 )
 
@@ -31,6 +32,7 @@ const (
 	DefaultMaxEventBytes        = 256 << 10
 	DefaultActiveRunIdleTimeout = 2 * time.Minute
 	DefaultIdempotencyWindow    = 5 * time.Minute
+	DefaultLeaseTTL             = 30 * time.Second
 
 	defaultSweepInterval = time.Minute
 )
@@ -43,6 +45,7 @@ type Config struct {
 	MaxEventBytes        int
 	ActiveRunIdleTimeout time.Duration
 	IdempotencyWindow    time.Duration
+	LeaseTTL             time.Duration
 }
 
 func orDefault[T int | time.Duration](v, def T) T {
@@ -59,6 +62,7 @@ func normalizeConfig(cfg Config) Config {
 	cfg.MaxEventBytes = orDefault(cfg.MaxEventBytes, DefaultMaxEventBytes)
 	cfg.ActiveRunIdleTimeout = orDefault(cfg.ActiveRunIdleTimeout, DefaultActiveRunIdleTimeout)
 	cfg.IdempotencyWindow = orDefault(cfg.IdempotencyWindow, DefaultIdempotencyWindow)
+	cfg.LeaseTTL = orDefault(cfg.LeaseTTL, DefaultLeaseTTL)
 	if cfg.InstanceID == "" {
 		cfg.InstanceID = randomHex(6)
 	}

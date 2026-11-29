@@ -16,38 +16,51 @@ import (
 
 const reconnectDelay = 200 * time.Millisecond
 
-type steerQueue struct {
+type inbox[T any] struct {
 	mu    sync.Mutex
-	texts []string
+	items []T
+	wake  chan struct{}
 }
 
-func (q *steerQueue) push(text string) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.texts = append(q.texts, text)
+func newInbox[T any]() *inbox[T] {
+	return &inbox[T]{wake: make(chan struct{}, 1)}
 }
 
-func (q *steerQueue) drain() []string {
+func (q *inbox[T]) push(item T) {
+	q.mu.Lock()
+	q.items = append(q.items, item)
+	q.mu.Unlock()
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (q *inbox[T]) drain() []T {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	texts := q.texts
-	q.texts = nil
-	return texts
+	items := q.items
+	q.items = nil
+	return items
 }
 
 type commandWatcher struct {
-	client *http.Client
-	url    string
-	runID  string
-	cancel context.CancelCauseFunc
-	steers *steerQueue
-	logger *slog.Logger
-	cursor model.Cursor
+	client    *http.Client
+	url       string
+	runID     string
+	cancel    context.CancelCauseFunc
+	steers    *inbox[string]
+	approvals *inbox[model.Event]
+	logger    *slog.Logger
+	cursor    model.Cursor
 }
 
 func newCommandWatcher(url, runID string, cancel context.CancelCauseFunc, logger *slog.Logger) *commandWatcher {
 	// No client Timeout: it would cut the long-lived SSE response.
-	return &commandWatcher{client: &http.Client{}, url: url, runID: runID, cancel: cancel, steers: &steerQueue{}, logger: logger}
+	return &commandWatcher{
+		client: &http.Client{}, url: url, runID: runID, cancel: cancel,
+		steers: newInbox[string](), approvals: newInbox[model.Event](), logger: logger,
+	}
 }
 
 func (w *commandWatcher) run(ctx context.Context) {
@@ -102,6 +115,8 @@ func (w *commandWatcher) handle(f sseFrame) {
 		if text := steerText(cmd.Payload); text != "" {
 			w.steers.push(text)
 		}
+	case model.TypeApprovalResolved:
+		w.approvals.push(cmd)
 	}
 }
 

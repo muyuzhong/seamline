@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -246,6 +247,118 @@ func TestCommandLog(t *testing.T) {
 	w.must(model.TypeRunStarted, 2)
 	if ev, err := command(model.TypeCancel, ""); err != nil || ev.Seq != 4 || ev.RunID != "" {
 		t.Fatalf("next run's command must continue the counter: %+v err=%v", ev, err)
+	}
+}
+
+func TestApprovalGate(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryStorage(WithRetention(Retention{MaxActiveRunBytes: 700}))
+	w := newWriter(t, s, "gate")
+	appendEvent := func(e model.Entry) model.SessionMeta {
+		t.Helper()
+		_, info, err := s.Append(ctx, w.id, e)
+		if err != nil {
+			t.Fatalf("append %s %s: %v", e.Type, e.InterruptID, err)
+		}
+		return info
+	}
+	request := func(runID, id string) model.SessionMeta {
+		t.Helper()
+		return appendEvent(model.Entry{Type: model.TypeApprovalRequested, RunID: runID, InterruptID: id})
+	}
+	resolve := func(id string) (model.SessionMeta, error) {
+		_, info, err := s.AppendCommand(ctx, w.id, model.Entry{Type: model.TypeApprovalResolved, InterruptID: id, Payload: payloadOf(200)})
+		return info, err
+	}
+
+	appendEvent(model.Entry{Type: model.TypeRunStarted, RunID: "run_a"})
+	request("run_a", "call_1")
+	request("run_a", "call_2")
+	info := request("run_a", "call_1")
+	if info.State != model.StateWaitingApproval || !slices.Equal(info.PendingInterruptIDs, []string{"call_1", "call_2"}) {
+		t.Fatalf("parallel gates must all be pending and a re-request must change nothing: %+v", info)
+	}
+	info.PendingInterruptIDs[0] = "mutated"
+	if again, _, _ := s.Stream(ctx, w.id); again.PendingInterruptIDs[0] != "call_1" {
+		t.Fatalf("meta must not alias the pending set: %+v", again)
+	}
+	if _, _, err := s.AppendCommand(ctx, w.id, model.Entry{Type: model.TypeSteer, Payload: payloadOf(400)}); !errors.Is(err, ErrActiveRunQuotaExceeded) {
+		t.Fatalf("want the quota to reject a steer, got %v", err)
+	}
+	if info, err := resolve("call_1"); err != nil || info.State != model.StateWaitingApproval || !slices.Equal(info.PendingInterruptIDs, []string{"call_2"}) {
+		t.Fatalf("approval_resolved must be exempt from the quota and release only its gate: %+v err=%v", info, err)
+	}
+	for _, id := range []string{"call_1", "call_9"} {
+		if _, err := resolve(id); !errors.Is(err, ErrApprovalNotPending) {
+			t.Fatalf("resolve %s: want ErrApprovalNotPending, got %v", id, err)
+		}
+	}
+	if info, err := resolve("call_2"); err != nil || info.State != model.StateRunning || len(info.PendingInterruptIDs) != 0 || info.CommandLatestSeq != 2 {
+		t.Fatalf("the last resolution must return the run to running: %+v err=%v", info, err)
+	}
+
+	appendEvent(model.Entry{Type: model.TypeRunFinished})
+	appendEvent(model.Entry{Type: model.TypeRunStarted, RunID: "run_b"})
+	request("run_b", "call_1")
+	if info := appendEvent(model.Entry{Type: model.TypeRunFailed}); info.State != model.StateFailed || len(info.PendingInterruptIDs) != 0 {
+		t.Fatalf("the end of a run must clear its pending approvals: %+v", info)
+	}
+	if _, err := resolve("call_1"); !errors.Is(err, ErrNoActiveRun) {
+		t.Fatalf("a late resolution must find no run, got %v", err)
+	}
+	if info := request("", "call_x"); info.State != model.StateFailed || len(info.PendingInterruptIDs) != 0 {
+		t.Fatalf("approval_requested outside a run must stay history: %+v", info)
+	}
+}
+
+func TestLeaseRenewal(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	clock := newTestClock(t0)
+	s := NewMemoryStorage(WithClock(clock.Now))
+	w := newWriter(t, s, "lease")
+	renew := func(runID string) (model.SessionMeta, error) {
+		return s.RenewLease(ctx, w.id, runID, 30*time.Second)
+	}
+	publish := func(eventType, runID string) model.SessionMeta {
+		t.Helper()
+		_, info, err := s.Append(ctx, w.id, model.Entry{Type: eventType, RunID: runID})
+		if err != nil {
+			t.Fatalf("append %s: %v", eventType, err)
+		}
+		return info
+	}
+	expiresAt := func(info model.SessionMeta) time.Time {
+		t.Helper()
+		if info.Lease == nil {
+			t.Fatalf("want a leased run: %+v", info)
+		}
+		return info.Lease.ExpiresAt
+	}
+
+	if _, err := renew("run_a"); !errors.Is(err, ErrNoActiveRun) {
+		t.Fatalf("want ErrNoActiveRun, got %v", err)
+	}
+	if info := publish(model.TypeRunStarted, "run_a"); info.Lease != nil {
+		t.Fatalf("a run has no lease before its first heartbeat: %+v", info)
+	}
+	if _, err := renew("run_b"); !errors.Is(err, ErrRunMismatch) {
+		t.Fatalf("want ErrRunMismatch, got %v", err)
+	}
+	clock.Set(t0.Add(time.Second))
+	info, err := renew("run_a")
+	if err != nil || info.Lease.TTLMs != 30000 || !expiresAt(info).Equal(t0.Add(31*time.Second)) || info.LatestSeq != 1 || !info.UpdatedAt.Equal(t0) {
+		t.Fatalf("a heartbeat must lease the run without a seq or an updated_at change: %+v err=%v", info, err)
+	}
+	clock.Set(t0.Add(10 * time.Second))
+	if info := publish("note", ""); !expiresAt(info).Equal(t0.Add(31 * time.Second)) {
+		t.Fatalf("an event without run_id must not renew the lease: %+v", info.Lease)
+	}
+	if info := publish("assistant_delta", "run_a"); !expiresAt(info).Equal(t0.Add(40 * time.Second)) {
+		t.Fatalf("an event of the lease holder must renew the lease: %+v", info.Lease)
+	}
+	if info := publish(model.TypeRunFinished, "run_a"); info.Lease != nil {
+		t.Fatalf("the end of a run must drop its lease: %+v", info.Lease)
 	}
 }
 

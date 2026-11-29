@@ -13,9 +13,7 @@ import (
 type sessionActor struct {
 	mu             sync.Mutex
 	sessionID      string
-	epoch          string
-	runStart       uint64
-	runActiveAt    time.Time
+	meta           model.SessionMeta
 	events         feed
 	commands       feed
 	lastActiveNano atomic.Int64
@@ -24,14 +22,14 @@ type sessionActor struct {
 
 func newSessionActor(meta model.SessionMeta, store hotwindow.Storage, idemWindow time.Duration) *sessionActor {
 	return &sessionActor{
-		sessionID:   meta.SessionID,
-		epoch:       meta.Epoch,
-		runStart:    meta.ActiveRunStartSeq,
-		runActiveAt: meta.UpdatedAt,
+		sessionID: meta.SessionID,
+		meta:      meta,
 		events: newFeed(store.Append, store.ReadAfter,
-			func(m model.SessionMeta) uint64 { return m.EarliestSeq }, meta.LatestSeq, idemWindow),
+			func(m model.SessionMeta) uint64 { return m.EarliestSeq },
+			func(m model.SessionMeta) uint64 { return m.LatestSeq }, idemWindow),
 		commands: newFeed(store.AppendCommand, store.ReadCommandsAfter,
-			func(m model.SessionMeta) uint64 { return m.CommandEarliestSeq }, meta.CommandLatestSeq, idemWindow),
+			func(m model.SessionMeta) uint64 { return m.CommandEarliestSeq },
+			func(m model.SessionMeta) uint64 { return m.CommandLatestSeq }, idemWindow),
 	}
 }
 
@@ -58,8 +56,7 @@ func (a *sessionActor) commitLocked(ctx context.Context, f *feed, e model.Entry)
 	if err != nil {
 		return model.Event{}, err
 	}
-	// UpdatedAt moves only with events, so commands never extend the run idle deadline.
-	f.head, a.runStart, a.runActiveAt = ev.Seq, meta.ActiveRunStartSeq, meta.UpdatedAt
+	a.meta = meta
 	f.fanOutLocked(eventDelivery(ev))
 	return ev, nil
 }
@@ -67,7 +64,7 @@ func (a *sessionActor) commitLocked(ctx context.Context, f *feed, e model.Entry)
 func (a *sessionActor) attachLocked(f *feed, sub *subscriber) subSnapshot {
 	f.subscribers[sub] = struct{}{}
 	a.touch()
-	return subSnapshot{head: model.Cursor{Epoch: a.epoch, Seq: f.head}, runStart: a.runStart}
+	return subSnapshot{head: model.Cursor{Epoch: a.meta.Epoch, Seq: f.latest(a.meta)}, runStart: a.meta.ActiveRunStartSeq}
 }
 
 func (a *sessionActor) detach(f *feed, sub *subscriber) {
@@ -101,5 +98,5 @@ func (a *sessionActor) evictable(now time.Time, idleTTL time.Duration) bool {
 	defer a.mu.Unlock()
 	idle := now.Sub(time.Unix(0, a.lastActiveNano.Load())) > idleTTL
 	listening := len(a.events.subscribers) + len(a.commands.subscribers)
-	return idle && a.pins.Load() == 0 && listening == 0 && a.runStart == 0
+	return idle && a.pins.Load() == 0 && listening == 0 && a.meta.ActiveRunStartSeq == 0
 }

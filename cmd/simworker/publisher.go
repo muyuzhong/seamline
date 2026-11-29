@@ -53,15 +53,20 @@ type publisher struct {
 }
 
 func (p *publisher) publish(ctx context.Context, eventType string, payload any) (model.PublishResult, error) {
+	return p.send(ctx, model.PublishRequest{Type: eventType}, payload)
+}
+
+func (p *publisher) send(ctx context.Context, req model.PublishRequest, payload any) (model.PublishResult, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return model.PublishResult{}, err
 	}
 	p.n++
-	req := model.PublishRequest{Type: eventType, RunID: p.runID, Payload: raw, IdempotencyKey: fmt.Sprintf("%s:%d", p.runID, p.n)}
+	req.RunID, req.Payload, req.IdempotencyKey = p.runID, raw, fmt.Sprintf("%s:%d", p.runID, p.n)
 
 	for attempt := 1; ; attempt++ {
-		res, err := postEvent(ctx, p.client, p.endpoint, req)
+		var res model.PublishResult
+		err := postJSON(ctx, p.client, p.endpoint, req, &res)
 		if err == nil || attempt >= p.attempts || !retryable(ctx, err) {
 			return res, err
 		}
@@ -85,30 +90,26 @@ func (p *publisher) abort(cause error) error {
 	return cause
 }
 
-func postEvent(ctx context.Context, client *http.Client, endpoint string, pub model.PublishRequest) (model.PublishResult, error) {
-	body, err := json.Marshal(pub)
+func postJSON(ctx context.Context, client *http.Client, endpoint string, body, dst any) error {
+	raw, err := json.Marshal(body)
 	if err != nil {
-		return model.PublishResult{}, err
+		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
-		return model.PublishResult{}, err
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return model.PublishResult{}, err
+		return err
 	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return model.PublishResult{}, statusErrorOf(resp)
+		return statusErrorOf(resp)
 	}
-	var res model.PublishResult
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return model.PublishResult{}, err
-	}
-	return res, nil
+	return json.NewDecoder(resp.Body).Decode(dst)
 }

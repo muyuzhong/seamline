@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,75 +19,106 @@ import (
 	"github.com/muyuzhong/seamline/internal/server"
 )
 
-func TestWorkerFollowsSteerAndCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	b := broker.New(hotwindow.NewMemoryStorage(), broker.Config{})
-	srv := httptest.NewServer(server.NewHandler(b, server.Config{}))
+func newSimEnv(t *testing.T, cfg broker.Config) (*broker.Broker, string, *atomic.Bool) {
+	t.Helper()
+	b := broker.New(hotwindow.NewMemoryStorage(), cfg)
+	h := server.NewHandler(b, server.Config{})
+	partitioned := &atomic.Bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if partitioned.Load() {
+			http.Error(w, "partitioned", http.StatusServiceUnavailable)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
 	t.Cleanup(func() {
 		_ = b.Close()
 		srv.Close()
 	})
-	const sid = "sim"
-	events, err := b.Subscribe(ctx, sid, model.Cursor{})
+	return b, srv.URL, partitioned
+}
+
+func subscribeEvents(t *testing.T, b *broker.Broker, sid string) *broker.Subscription {
+	t.Helper()
+	sub, err := b.Subscribe(context.Background(), sid, model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer events.Cancel()
+	t.Cleanup(sub.Cancel)
+	return sub
+}
 
-	cfg := simConfig{base: srv.URL, session: sid, runID: "run_t", prompt: "go", text: strings.Repeat("word ", 400), delay: 10 * time.Millisecond, attempts: 1}
+func startWorker(ctx context.Context, cfg simConfig) <-chan error {
 	done := make(chan error, 1)
 	go func() {
 		_, err := runSimulation(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		done <- err
 	}()
-	next := func(eventType string) model.Event {
-		t.Helper()
-		deadline := time.After(5 * time.Second)
-		for {
-			select {
-			case d, ok := <-events.Events:
-				if !ok {
-					t.Fatalf("event stream closed: %v", events.Err())
-				}
-				if d.Event.Type == eventType {
-					return d.Event
-				}
-			case <-deadline:
-				t.Fatalf("timed out waiting for %s", eventType)
-			}
-		}
-	}
-	submit := func(cmdType, payload string) {
-		t.Helper()
-		if _, err := b.Submit(ctx, sid, model.PublishRequest{Type: cmdType, Payload: json.RawMessage(payload)}); err != nil {
-			t.Fatalf("Submit %s: %v", cmdType, err)
-		}
-	}
+	return done
+}
 
-	next("assistant_delta")
-	submit(model.TypeSteer, `{"text":"focus on Redis"}`)
+func waitWorker(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("worker did not stop")
+		return nil
+	}
+}
+
+func nextOfType(t *testing.T, sub *broker.Subscription, eventType string) model.Event {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case d, ok := <-sub.Events:
+			if !ok {
+				t.Fatalf("event stream closed: %v", sub.Err())
+			}
+			if d.Event.Type == eventType {
+				return d.Event
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s", eventType)
+		}
+	}
+}
+
+func submit(t *testing.T, b *broker.Broker, sid string, req model.PublishRequest) {
+	t.Helper()
+	if _, err := b.Submit(context.Background(), sid, req); err != nil {
+		t.Fatalf("Submit %s: %v", req.Type, err)
+	}
+}
+
+func TestWorkerFollowsSteerAndCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b, url, _ := newSimEnv(t, broker.Config{})
+	const sid = "sim"
+	events := subscribeEvents(t, b, sid)
+
+	done := startWorker(ctx, simConfig{base: url, session: sid, runID: "run_t", prompt: "go", text: strings.Repeat("word ", 400), delay: 10 * time.Millisecond, attempts: 1})
+	nextOfType(t, events, "assistant_delta")
+	submit(t, b, sid, model.PublishRequest{Type: model.TypeSteer, Payload: json.RawMessage(`{"text":"focus on Redis"}`)})
 	var steer struct {
 		Content string `json:"content"`
 		Steer   bool   `json:"steer"`
 	}
-	got := next("user_message")
+	got := nextOfType(t, events, "user_message")
 	if err := json.Unmarshal(got.Payload, &steer); err != nil || steer.Content != "focus on Redis" || !steer.Steer || got.RunID != "run_t" {
 		t.Fatalf("a steer must become a user_message in the same run: %+v (%s)", got, got.Payload)
 	}
-	next("assistant_delta")
+	nextOfType(t, events, "assistant_delta")
 
-	submit(model.TypeCancel, `{"reason":"user"}`)
-	if got := next(model.TypeRunInterrupted); string(got.Payload) != `{"reason":"cancelled","run_id":"run_t"}` {
+	submit(t, b, sid, model.PublishRequest{Type: model.TypeCancel, Payload: json.RawMessage(`{"reason":"user"}`)})
+	if got := nextOfType(t, events, model.TypeRunInterrupted); string(got.Payload) != `{"reason":"cancelled","run_id":"run_t"}` {
 		t.Fatalf("a cancel must end the run with run_interrupted: %+v (%s)", got, got.Payload)
 	}
-	select {
-	case err := <-done:
-		if !errors.Is(err, errCancelled) {
-			t.Fatalf("runSimulation = %v, want errCancelled", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("worker did not stop after cancel")
+	if err := waitWorker(t, done); !errors.Is(err, errCancelled) {
+		t.Fatalf("runSimulation = %v, want errCancelled", err)
 	}
 	if snap, _, _ := b.Inspect(ctx, sid); snap.Meta.State != model.StateInterrupted {
 		t.Fatalf("session state = %s, want interrupted", snap.Meta.State)

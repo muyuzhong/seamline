@@ -21,7 +21,7 @@
 放弃 Phase 1 将流拆分为 `Record` 与 `InFlight` 并在 Broker 内做字符串 `+` 拼接的做法，全链路统一为单一不可变结构 **`Event`**：
 
 - **单一事件原语**：无论是用户输入、单步文本 `delta`、多路并行工具调用（Parallel Tool Calls）交错输出的半截 JSON 参数碎片、思维链块，还是 `run_started` / `run_finished` 状态事件，进入会话即分配严格递增的 `seq = 1, 2, 3...`，Broker **不解析、不拼接 `Payload json.RawMessage`**，100% 原样缓存与广播。
-- **单一游标格式 `<epoch>:<seq>`**：每一条业务事件帧在 SSE 上均携带 `id: <epoch>:<seq>`，且**不写 `event:` 行**（浏览器 `EventSource` 按默认 `message` 派发，生产者的 `type` 永远不会与控制帧重名）；不带 `id:` 的帧仅限 `cursor_reset` 与 `stream_error` 两类控制帧。发布请求为 `{"type","run_id","payload","idempotency_key"}`（`type` 必填；`run_id` 可选，用于 Run 栅栏（§5.2）；`payload` 可选且须为合法 JSON），响应为 `{"epoch","seq","deduplicated"}`。客户端在 `seq = 42` 断线重连时，服务端精确从 `seq = 43` 起补发，零重传浪费，客户端只需维护一套纯粹的增量事件消费逻辑。
+- **单一游标格式 `<epoch>:<seq>`**：每一条业务事件帧在 SSE 上均携带 `id: <epoch>:<seq>`，且**不写 `event:` 行**（浏览器 `EventSource` 按默认 `message` 派发，生产者的 `type` 永远不会与控制帧重名）；不带 `id:` 的帧仅限 `cursor_reset` 与 `stream_error` 两类控制帧。发布请求为 `{"type","run_id","interrupt_id","payload","idempotency_key"}`（`type` 必填；`run_id` 可选，用于 Run 栅栏（§5.2）；`interrupt_id` 仅审批事件与命令必填（§5.5）；`payload` 可选且须为合法 JSON），响应为 `{"epoch","seq","deduplicated"}`。客户端在 `seq = 42` 断线重连时，服务端精确从 `seq = 43` 起补发，零重传浪费，客户端只需维护一套纯粹的增量事件消费逻辑。
 - **下游完全中立**：对外仅为标准 HTTP POST + W3C SSE（同时支持 `Last-Event-ID` 请求头与 `?after_seq=<epoch>:<seq>` 查询参数），任何自建后端服务（Go / Python / Rust / Node）、CLI/TUI、桌面/移动端、协作子 Agent 或原生浏览器 `EventSource` 均可直连。
 
 ### 1.3 分段水位锁定与三层硬字节配额（解决未落库长任务防截断）
@@ -43,10 +43,11 @@
    - **淘汰铁律**：`HistoryTTL` 与 `MaxHistoryBytes` **仅允许淘汰 `seq < active_run_start_seq` 的已完结轮次事件**（当 `active_run_start_seq == 0` 时可淘汰全部历史事件）。因此只要当前轮仍在运行，始终满足 **`earliest_seq <= active_run_start_seq`**——中途任意时刻刷新或重连，未落主库的当前轮事件 100% 完整在位。
    - **最近一轮保护**：最近一个已完结轮次（`[last_run_start_seq .. last_run_end_seq]`）**不参与 `MaxHistoryBytes` 字节淘汰**，且它的 `HistoryTTL` **从该轮结束时刻开始计算**；直到下一轮完结、它不再是"最近一轮"后，才按普通历史事件处理。由于保留窗口必须连续，排在最近一轮之后的轮外历史也要等该轮按 `HistoryTTL` 过期后才能按字节淘汰，在此之前保留的历史字节可以超过 `MaxHistoryBytes`（仍受 `HistoryTTL` 约束）。否则一轮超过 `MaxHistoryBytes` 或运行超过 `HistoryTTL` 时，会在 `run_finished` 提交的同一刻被淘汰大半，破坏 §2.3 情形 B（客户端在主库事务提交前读主库，需要从热窗口补发 `(S_prev, S]`）。
 2. **静默僵尸轮自动封存（`ActiveRunIdleTimeout`，默认 `2m`）**：
-   - 每次成功发布事件均续期活跃轮空闲期限。若生产者崩溃或静默超过 `ActiveRunIdleTimeout` 仍未发终态事件（控制面 Worker Lease 上线前的最小兜底，上线后与租约机制复用同一路径），后台清扫器自动追加一条终态事件（`type: "run_failed"`, `payload: {"reason":"idle_timeout"}`），扇出给订阅者并将 `active_run_start_seq` 归零，防止死流永久锁死内存。生产者空闲等待下游慢工具时可发送轻量心跳或状态事件续期。
+   - 每次成功发布事件均续期活跃轮空闲期限。若未持有租约的生产者崩溃或静默超过 `ActiveRunIdleTimeout` 仍未发终态事件，后台清扫器自动追加一条终态事件（`type: "run_failed"`, `payload: {"reason":"idle_timeout"}`），扇出给订阅者并将 `active_run_start_seq` 归零，防止死流永久锁死内存。
+   - 持有心跳租约（§5.6）的轮不再受空闲期限约束，改由租约到期判死（`{"reason":"worker_lost"}`），两者复用同一条封存路径。生产者空闲等待下游慢工具或人工审批时应发送心跳，而不是发布无意义的状态事件。
 3. **三层硬字节配额（封死大包与内存膨胀）**：
    - `MaxEventBytes`（默认 `256 KiB`）：限制单次 `PublishRequest` 的载荷字节数，入口处拦截，超限返回 `413`（`ErrEventTooLarge`）；
-   - `MaxActiveRunBytes`（默认 `16 MiB` / 会话）：限制当前锁定活跃区（`seq >= active_run_start_seq`，连同本轮待处理的控制命令，§5.3）累计保留字节数（足以容纳 **50,000+ 条**流式 Token / 工具 JSON 碎片事件，同时在异常 Worker 死循环狂吐事件时以 `413 ErrActiveRunQuotaExceeded` 熔断防 OOM）。**终态事件（`run_finished` / `run_failed` / `run_interrupted`）与 `cancel` 命令豁免此配额检查**（自身仍受 `MaxEventBytes` 限制），保证超限后生产者仍能正常结束本轮、用户仍能取消本轮；
+   - `MaxActiveRunBytes`（默认 `16 MiB` / 会话）：限制当前锁定活跃区（`seq >= active_run_start_seq`，连同本轮待处理的控制命令，§5.3）累计保留字节数（足以容纳 **50,000+ 条**流式 Token / 工具 JSON 碎片事件，同时在异常 Worker 死循环狂吐事件时以 `413 ErrActiveRunQuotaExceeded` 熔断防 OOM）。**终态事件（`run_finished` / `run_failed` / `run_interrupted`）与 `cancel` / `approval_resolved` 命令豁免此配额检查**（自身仍受 `MaxEventBytes` 限制），保证超限后生产者仍能正常结束本轮、用户仍能取消本轮或答复审批；
    - `MaxHistoryBytes`（默认 `8 MiB` / 会话）+ `HistoryTTL`（默认 `15m`）：仅对已完结历史区事件执行 FIFO 淘汰，推进 `earliest_seq`。
 
 ### 1.4 每会话独立 `epoch` 与 `MetaTTL`
@@ -121,15 +122,15 @@ data: {"reason":"cursor_expired","requested_epoch":"9f8e7d6c5b4a","requested_seq
 
 | 对比维度 | **Centrifugo（无状态实时广播网关）** | **Seamline（有状态 Agent 会话总线）** |
 | :--- | :--- | :--- |
-| **1. 后台 Worker 暴毙监管** | ❌ 不感知发布者死活；Worker OOM 崩溃后前端永久卡在“思考中”。 | ✅ **内置 Worker 心跳租约（Lease）**：失联超时自动封存当前活跃轮、置为 `failed (worker_lost)` 并广播终态。 |
-| **2. 人工审批防重门禁** | ❌ 多端同时点“批准”仅被当作两条普通消息转发，业务需自建分布式锁。 | ✅ **一等公民 `WaitingApproval` 原子锁**：按 `interrupt_id` 执行 CAS 幂等解锁，多端连点全局严格仅放行首次。 |
+| **1. 后台 Worker 暴毙监管** | ❌ 不感知发布者死活；Worker OOM 崩溃后前端永久卡在“思考中”。 | ✅ **内置 Worker 心跳租约（Lease）**：失联超时自动封存当前活跃轮、置为 `failed (worker_lost)` 并广播终态（Phase 2b-2 已实现，§5.6）。 |
+| **2. 人工审批防重门禁** | ❌ 多端同时点“批准”仅被当作两条普通消息转发，业务需自建分布式锁。 | ✅ **一等公民 `WaitingApproval` 原子锁**：按 `interrupt_id` 执行 CAS 幂等解锁，多端连点全局严格仅放行首次（Phase 2b-2 已实现，§5.5）。 |
 | **3. 反向运行干预信道** | ❌ 单向下行推送为主，停止与插话需业务后端自建信令队列处理竞态。 | ✅ **双向非对称控制流**：内置面向后台 Worker 的控制订阅信道，原生支持 `Cancel`（立即停机）与 `Steer`（插话排队）（Phase 2b-1 已实现，§5.3）。 |
-| **4. 同会话并发防撞** | ❌ 同一频道允许任意多发布者并发混推。 | ✅ **内置 Run 互斥策略**：同一 `session_id` 并发触发时原生 `reject`，并以可选 `run_id` 栅栏隔离过期 Worker（Phase 2b-1 已实现，§5.1–§5.2）；`interrupt` / `enqueue` 见 Phase 2b-2。 |
+| **4. 同会话并发防撞** | ❌ 同一频道允许任意多发布者并发混推。 | ✅ **内置 Run 互斥策略**：同一 `session_id` 并发触发时原生 `reject`，并以可选 `run_id` 栅栏隔离过期 Worker（Phase 2b-1 已实现，§5.1–§5.2）；`interrupt` / `enqueue` 见 Phase 2b-3。 |
 | **5. 未落库长任务防截断** | ⚠️ 纯固定大小/TTL 滑窗，单轮海量 Token 易把正在生成的头部挤丢。 | ✅ **分段水位锁定（`active_run_start_seq`）**：滑动淘汰只清已完结轮次，运行中未落库事件全程锁定免截断。 |
 
 ---
 
-## 5. 有状态控制面 Phase 2b-1：Run 互斥、`run_id` 栅栏与命令信道
+## 5. 有状态控制面（Phase 2b-1 / 2b-2）：Run 互斥、`run_id` 栅栏、命令信道、审批门禁与心跳租约
 
 借鉴 OpenAI Codex 的 SQ/EQ 双队列：事件流（EQ，Worker → 客户端）即已有的会话事件流；新增的命令流（SQ，客户端 → Worker）是同一会话的第二条有序日志。两条日志共用同一个 `epoch`、同一套游标分类、补发与 SSE 帧格式，只有日志本身不同。
 
@@ -137,7 +138,7 @@ data: {"reason":"cursor_expired","requested_epoch":"9f8e7d6c5b4a","requested_seq
 - 同一会话同时只允许一轮运行：运行中再次收到 `run_started` 返回 `409 active_run_exists`，什么也不提交。
 - **判定放在存储层的运行状态机里**（而不是在 Broker Actor 里镜像运行状态后再判断）：判定、分配 `seq` 与写入运行状态是同一次提交（Redis 中为同一个 Lua 脚本的一个分支），没有跨层的"先查后写"竞态，也不需要在 Actor 中重复保存运行状态。
 - **`idempotency_key` 查重先于判定**：首次已提交的 `run_started` 在重试时返回 `deduplicated`，不会被自己的那一轮拒绝。
-- **`interrupt` 推迟到 Phase 2b-2**：服务端"新轮顶替旧轮"需要在一次提交中写三件事（封存旧轮、通知旧 Worker、开新轮），即多 `seq` 的 `Append`；且只有旧 Worker 携带 `run_id` 栅栏时才安全。客户端今天即可组合出同样效果：`cancel` → 等待 `run_interrupted` → `run_started`。Phase 2b-2 的 `interrupt` / `enqueue` 将作为同一个策略字段，在同一处判定分支中读取。
+- **`interrupt` 推迟到 Phase 2b-3**：服务端"新轮顶替旧轮"需要在一次提交中写三件事（封存旧轮、通知旧 Worker、开新轮），即多 `seq` 的 `Append`；且只有旧 Worker 携带 `run_id` 栅栏时才安全。客户端今天即可组合出同样效果：`cancel` → 等待 `run_interrupted` → `run_started`。Phase 2b-3 的 `interrupt` / `enqueue` 将作为同一个策略字段，在同一处判定分支中读取。
 
 ### 5.2 可选 `run_id` 栅栏（Fencing）
 - `run_started` 携带的 `run_id` 成为 `active_run_id`；之后携带 `run_id` 的事件只会提交进这一轮：无活跃轮返回 `409 no_active_run`，`run_id` 不符返回 `409 run_mismatch`。**终态事件同样受栅栏约束**，因此被取消或被封存后"醒来"的过期 Worker 无法结束、也无法污染新的一轮。
@@ -147,15 +148,42 @@ data: {"reason":"cursor_expired","requested_epoch":"9f8e7d6c5b4a","requested_seq
 ### 5.3 命令信道（SQ）：存储在 `hotwindow`，按轮限定
 - **为什么放进 `Storage` 而不是只放在 `sessionActor` 内存里**：命令的目标校验（是否有活跃轮、`run_id` 是否匹配）与运行状态在同一次提交中原子完成；命令序号由存储分配，在会话 `epoch` 内单调、Actor 重建也不回退，`Last-Event-ID` 续传与 §3 游标分类原样复用；Phase 3 的 `RedisStorage` 只需第二个 Stream key 加同一个 meta hash，多实例下 `POST /commands` 与 Worker 的订阅落在不同实例也不会丢失。
 - **按轮限定的窗口**：命令日志只保存当前活跃轮的命令；每次结束一轮（Worker 终态事件或空闲封存）都清空这些命令并保留计数器。于是 Worker 无游标的全新订阅会补发本轮全部命令——**Worker 打开命令流之前就已发出的 `cancel` 也不会丢失**；新一轮的 Worker 永远看不到旧命令；命令无需 TTL。
-- **配额**：命令与本轮事件共享 `MaxActiveRunBytes`；`cancel` 豁免，与终态事件豁免同理。
+- **配额**：命令与本轮事件共享 `MaxActiveRunBytes`；`cancel` 与 `approval_resolved` 豁免，与终态事件豁免同理。
 - **不续期空闲计时**：命令不改变 `updated_at`（活跃轮空闲计时的依据），持续发送 `steer` 也无法让已失联 Worker 的运行永远挂着。
-- **开放词汇**：`type` 为任意非空字符串（空 `type` 返回 `400 invalid_request`），`cancel` 与 `steer` 是标准类型；服务端只赋予 `cancel` 配额豁免这一语义，其余由 Worker 解释。Phase 2b-2 的 `approval_resolved` 将在 `AppendCommand` 的同一处前置校验中做 `interrupt_id` CAS。
+- **开放词汇**：`type` 为任意非空字符串（空 `type` 返回 `400 invalid_request`），`cancel` 与 `steer` 是标准类型；服务端只赋予 `cancel`（配额豁免）与 `approval_resolved`（审批 CAS，§5.5）语义，其余由 Worker 解释。
 - 命令流对客户端同样可读：其它设备可以订阅命令流来显示"已请求停止"。
 
 ### 5.4 Worker 行为约定（参考实现 `cmd/simworker`）
 1. 先携带 `run_id` 发布 `run_started`（`409 active_run_exists` 表示已有别的轮在运行），之后每次发布都携带 `run_id`；任何 `409` 都表示自己已被栅栏隔离，直接停止，不再发终态事件。
-2. 无游标打开 `GET /v1/sessions/{id}/commands/stream`，断线后以 `Last-Event-ID` 续传，跳过已处理的命令与其它轮的命令。
-3. `cancel`：立即停机（取消上下文），发布 `run_interrupted {"reason":"cancelled"}`；`steer`：在下一轮输出边界发布为 `user_message`，继续同一轮，不丢弃活跃轮。
+2. 在本轮的上下文中每 `ttl/3` 发送一次 `POST /v1/sessions/{id}/heartbeat`；心跳收到 `409` 与发布收到 `409` 同样处理，其它错误在下一拍重试。
+3. 无游标打开 `GET /v1/sessions/{id}/commands/stream`，断线后以 `Last-Event-ID` 续传，跳过已处理的命令与其它轮的命令。
+4. `cancel`：立即停机（取消上下文），发布 `run_interrupted {"reason":"cancelled"}`；`steer`：在下一轮输出边界发布为 `user_message`，继续同一轮，不丢弃活跃轮。
+5. 以 `--approval` 运行时：流式输出结束后为每个工具调用发布 `approval_requested`（`interrupt_id = call_N`），等待每个 ID 的 `approval_resolved`（`{"decision":"approve"|"deny"}`），按到达顺序逐个发布 `tool_result`，最后发 `run_finished`；等待期间心跳与 `cancel` 照常生效。
+
+### 5.5 人工审批门禁（`waiting_approval` + `interrupt_id` CAS）
+- **`interrupt_id` 是信封字段，不读载荷**：与 `run_id` 一样位于请求与事件的顶层。若从 `payload.interrupt_id` 解析，会打破载荷透明，把服务端绑死在某个 Agent 框架的载荷格式上（LangGraph 的 `interrupt.id`、OpenAI 的 `call_id`……），Redis Lua 中也要 `cjson.decode`；顶层字段只是一个 `ARGV`。
+- **一组待审批 ID，而非单个槽位**：并行工具调用常常各自需要审批，每个调用一张卡片、独立答复。带 `interrupt_id` 的 `approval_requested` 把该 ID 加入本轮的待审批集合（重复请求同一 ID 不变，轮外则只是历史事件）；集合非空时会话状态为 `waiting_approval`（由集合推导，不单独存储）。单槽设计要么新增"已有待审批"的冲突错误，要么覆盖丢失前一个；集合让这个错误不复存在。集合无需单独上限：每个 ID 都随一条计入 `MaxActiveRunBytes` 的事件而来。
+- **原子 CAS**：`approval_resolved` 命令在 `AppendCommand` 的同一次提交中完成"目标校验 → ID 是否待审批 → 追加命令并释放 ID"；ID 不在集合中（已被另一次点击放行，或从未请求）返回 `409 approval_not_pending`，什么也不提交。
+- **重试去重与多端冲突**：`idempotency_key` 查重先于 CAS，所以同一次点击的网络重试返回 `200 deduplicated`，另一个标签页用自己的 key 点击则得到 `409`。因此客户端"每次点击一个 key"，不能拿 `interrupt_id` 当 key（否则 B 标签页的拒绝会被误报为 `200 deduplicated`），并带上 `run_id`，防止过期标签页用 `call_1` 这类跨轮复用的 ID 放行新一轮的门禁（得到 `run_mismatch`）。
+- **配额豁免且有界**：`approval_resolved` 与 `cancel` 一样豁免 `MaxActiveRunBytes`，超限的轮仍能被答复；每条豁免提交都会释放一个待审批 ID，失败的 CAS 不提交，所以豁免不会无限增长。
+- **随轮结束清空**：待审批集合属于轮状态，任何一次结束（终态事件、空闲封存、租约封存）都会清空它；迟到的答复得到 `409 no_active_run`。
+- **答复只在命令日志里**：命令不占用事件 seq；Worker 收到答复后发布它接下来做的事（参考实现发布 `tool_result`）。刷新后的页面通过 `GET /v1/sessions/{id}` 的 `pending_interrupt_ids` 得知仍未答复的门禁，或读命令流获知获胜的答复。服务端不把答复镜像到事件日志：那需要跨两条日志的提交，并破坏"命令不占事件 seq"的约束。
+
+### 5.6 Worker 心跳租约（`POST /heartbeat` + `worker_lost`）
+- **租约存放在 Storage，而不是 Actor 计时器**：`run_id` 栅栏在同一次提交里校验，无需在 Actor 中复制 `active_run_id`；`Inspect` 直接读到 `meta.lease`；Actor 重建（Phase 3 重启或切换实例）时随 `SessionMeta` 恢复；多实例下任意实例都能续期。代价是每次心跳一次存储写入（每 `ttl/3` 一次），不分配 seq、不扇出 SSE。心跳也不做成事件类型：那会占用 seq 并向所有订阅者广播噪音。
+- **显式加入**：`run_started` 不新增字段；一轮的第一次心跳 `{"run_id","lease_ttl_ms"}` 使其成为持租约的轮。`lease_ttl_ms` 为 `0` 时使用服务端默认 `--lease-ttl`（`30s`），负数返回 `400`，并且一律不超过 `ActiveRunIdleTimeout`：加入租约只会让失联检测更快，也就不需要单独的最大 TTL 配置。响应返回实际生效的 `{"ttl_ms","expires_at"}`。
+- **谁能续期**：心跳，以及点名该轮 `run_id` 的事件；不带 `run_id` 的事件与命令不续期——只有租约持有者的写入能证明它还活着。心跳必须带 `run_id`，否则过期 Worker 的心跳会让新一轮一直活着，所以没有 `run_id` 的轮不能持有租约。心跳重复发送无害，无需 `idempotency_key`。
+- **唯一的存活规则**：
+
+  | 轮 | 由什么续命 | 何时封存 | 载荷 |
+  | :--- | :--- | :--- | :--- |
+  | 无租约 | 任意事件 | 静默 `ActiveRunIdleTimeout`（`2m`） | `idle_timeout` |
+  | 持租约 | 心跳与点名 `run_id` 的事件 | 两者都停止 TTL 之后 | `worker_lost` |
+  | `waiting_approval` | 与存活无关，按上面所属的行 | | |
+
+  等待人工审批 15 分钟、TTL 30 秒的存活 Worker 每 10 秒心跳一次，空闲期限根本不参与判断；崩溃的持租约 Worker 在 TTL + 1 秒内被封存；没有租约却等待审批的 Worker 在 2 分钟后被封存——这是有意为之：等待人工就要持有租约，因此不需要 `ApprovalTimeout` 之类的额外配置。可接受的代价：主循环卡死而心跳协程仍在的 Worker 会一直存活，所以 Worker 应在本轮的上下文中心跳（参考实现即如此）。
+- **封存节奏**：清扫器在同一个 goroutine 中以 `min(SweepInterval, 1s)` 的节奏封存过期的轮，Actor 驱逐与存储清扫仍按 `SweepInterval`（`1m`）；否则 30 秒的租约最晚要 90 秒才会被封存。
+- **Phase 3（Redis）**：`RenewLease` 是一个 Lua 脚本（`TIME`、`run_id` 校验、`HSET lease_until`、`ZADD deadlines`），全局 ZSET 让任意实例无需扫描即可找到过期租约；封存脚本在提交前再次校验 `lease_until < TIME`（CAS），让并发的续期胜出。详见 [`ARCHITECTURE.md` §8](ARCHITECTURE.md)。
 
 ---
 
@@ -169,11 +197,12 @@ data: {"reason":"cursor_expired","requested_epoch":"9f8e7d6c5b4a","requested_seq
 - 同会话 Run 并发互斥（`reject`，`409 active_run_exists`）与可选 `run_id` 栅栏（`no_active_run` / `run_mismatch`）；
 - 面向后台 Worker 的可续传命令流（`POST /commands` + `GET /commands/stream`），标准 `cancel` / `steer`，`cmd/simworker` 完整示范。
 
-### Phase 2b-2：有状态 Agent 会话控制面（核心壁垒）
-- 同会话 Run 并发策略 `interrupt` / `enqueue`；
-- 命令流上的 `ApprovalResolved`（`approval_resolved`）；
-- `WaitingApproval` + `interrupt_id` 原子 CAS 幂等审批门禁；
-- Worker 心跳租约（Lease Timeout）与失联自动判死收尾。
+### Phase 2b-2：人工审批门禁与 Worker 心跳租约（已实现，§5.5–§5.6）
+- 命令流上的 `approval_resolved` 与 `waiting_approval` + `interrupt_id` 原子 CAS 审批门禁（并行门禁、`409 approval_not_pending`、配额豁免）；
+- Worker 心跳租约（`POST /heartbeat`，TTL 不超过 `ActiveRunIdleTimeout`）取代空闲期限，失联后封存为 `run_failed {"reason":"worker_lost"}`；`cmd/simworker` 后台心跳与 `--approval` 示范。
+
+### Phase 2b-3：Run 并发策略
+- 同会话 Run 并发策略 `interrupt` / `enqueue`（`interrupt` 依赖租约：被顶替且静默的旧 Worker 会在下一次心跳的 `409` 中得知）。
 
 ### Phase 3：可插拔 Redis 热存储后端与生产配套
 - `RedisStorage` 驱动（Redis Streams + 原生 `EXPIRE` + 透明 5~10ms Pipeline 微批刷写，支持多实例无状态水平扩展）；

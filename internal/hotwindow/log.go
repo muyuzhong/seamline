@@ -27,7 +27,7 @@ func (l *orderedLog) after(seq uint64) []model.Event {
 }
 
 func (l *orderedLog) next(epoch string, e model.Entry, now time.Time) model.Event {
-	return model.Event{Seq: l.top + 1, Epoch: epoch, Type: e.Type, RunID: e.RunID, Payload: e.Payload, CreatedAt: now.UTC()}
+	return model.Event{Seq: l.top + 1, Epoch: epoch, Type: e.Type, RunID: e.RunID, InterruptID: e.InterruptID, Payload: e.Payload, CreatedAt: now.UTC()}
 }
 
 func (l *orderedLog) push(ev model.Event) model.Event {

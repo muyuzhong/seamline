@@ -50,6 +50,7 @@ func NewHandler(b *broker.Broker, cfg Config) http.Handler {
 	mux.HandleFunc("GET /v1/sessions/{id}/stream", h.streamWith(b.Subscribe))
 	mux.HandleFunc("POST /v1/sessions/{id}/commands", h.publishWith(b.Submit))
 	mux.HandleFunc("GET /v1/sessions/{id}/commands/stream", h.streamWith(b.SubscribeCommands))
+	mux.HandleFunc("POST /v1/sessions/{id}/heartbeat", h.handleHeartbeat)
 	return withCORS(mux)
 }
 
@@ -108,6 +109,20 @@ func (h *handler) handleInspectSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (h *handler) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
+	var req model.HeartbeatRequest
+	if err := decodeJSON(w, r, publishEnvelopeBytes, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	lease, err := h.broker.Heartbeat(r.Context(), r.PathValue("id"), req)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, lease)
 }
 
 func (h *handler) publishWith(publish publishFunc) http.HandlerFunc {
