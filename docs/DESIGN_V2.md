@@ -21,7 +21,7 @@
 放弃 Phase 1 将流拆分为 `Record` 与 `InFlight` 并在 Broker 内做字符串 `+` 拼接的做法，全链路统一为单一不可变结构 **`Event`**：
 
 - **单一事件原语**：无论是用户输入、单步文本 `delta`、多路并行工具调用（Parallel Tool Calls）交错输出的半截 JSON 参数碎片、思维链块，还是 `run_started` / `run_finished` 状态事件，进入会话即分配严格递增的 `seq = 1, 2, 3...`，Broker **不解析、不拼接 `Payload json.RawMessage`**，100% 原样缓存与广播。
-- **单一游标格式 `<epoch>:<seq>`**：每一条业务事件帧在 SSE 上均携带 `id: <epoch>:<seq>`，且**不写 `event:` 行**（浏览器 `EventSource` 按默认 `message` 派发，生产者的 `type` 永远不会与控制帧重名）；不带 `id:` 的帧仅限 `cursor_reset` 与 `stream_error` 两类控制帧。发布请求为 `{"type","payload","idempotency_key"}`（`type` 必填、`payload` 可选且须为合法 JSON），响应为 `{"epoch","seq","deduplicated"}`。客户端在 `seq = 42` 断线重连时，服务端精确从 `seq = 43` 起补发，零重传浪费，客户端只需维护一套纯粹的增量事件消费逻辑。
+- **单一游标格式 `<epoch>:<seq>`**：每一条业务事件帧在 SSE 上均携带 `id: <epoch>:<seq>`，且**不写 `event:` 行**（浏览器 `EventSource` 按默认 `message` 派发，生产者的 `type` 永远不会与控制帧重名）；不带 `id:` 的帧仅限 `cursor_reset` 与 `stream_error` 两类控制帧。发布请求为 `{"type","run_id","payload","idempotency_key"}`（`type` 必填；`run_id` 可选，用于 Run 栅栏（§5.2）；`payload` 可选且须为合法 JSON），响应为 `{"epoch","seq","deduplicated"}`。客户端在 `seq = 42` 断线重连时，服务端精确从 `seq = 43` 起补发，零重传浪费，客户端只需维护一套纯粹的增量事件消费逻辑。
 - **下游完全中立**：对外仅为标准 HTTP POST + W3C SSE（同时支持 `Last-Event-ID` 请求头与 `?after_seq=<epoch>:<seq>` 查询参数），任何自建后端服务（Go / Python / Rust / Node）、CLI/TUI、桌面/移动端、协作子 Agent 或原生浏览器 `EventSource` 均可直连。
 
 ### 1.3 分段水位锁定与三层硬字节配额（解决未落库长任务防截断）
@@ -37,7 +37,7 @@
 ```
 
 1. **活跃轮起始水位 `active_run_start_seq`（免淘汰锁定，显式开轮）**：
-   - **只有显式 `run_started` 才开新轮**：会话处于非运行态（`idle` / `completed` / `failed` / `interrupted`）且收到 `type == "run_started"` 时，记录 `active_run_start_seq = event.Seq`，会话状态置为 `running`，并开始活跃轮锁定与 `ActiveRunIdleTimeout` 空闲计时。运行中再次收到 `run_started` 时保持原起点不变。生产者在一轮开始时必须先发 `run_started`。
+   - **只有显式 `run_started` 才开新轮**：会话处于非运行态（`idle` / `completed` / `failed` / `interrupted`）且收到 `type == "run_started"` 时，记录 `active_run_start_seq = event.Seq`，会话状态置为 `running`，并开始活跃轮锁定与 `ActiveRunIdleTimeout` 空闲计时。运行中再次收到 `run_started` 会被拒绝（`409 active_run_exists`，§5.1）。生产者在一轮开始时必须先发 `run_started`。
    - 非运行态下收到的其他事件（包括轮外的终态事件）直接分配 `seq` 进入历史区，不开新轮，也不会触发 `idle_timeout` 封存。
    - 当运行中收到终态事件（`type == "run_finished"` 或 `"run_failed"`，以及 Phase 2 控制面的 `"run_interrupted"`）提交成功时，重置 `active_run_start_seq = 0`，本轮全部事件转入历史区；
    - **淘汰铁律**：`HistoryTTL` 与 `MaxHistoryBytes` **仅允许淘汰 `seq < active_run_start_seq` 的已完结轮次事件**（当 `active_run_start_seq == 0` 时可淘汰全部历史事件）。因此只要当前轮仍在运行，始终满足 **`earliest_seq <= active_run_start_seq`**——中途任意时刻刷新或重连，未落主库的当前轮事件 100% 完整在位。
@@ -46,7 +46,7 @@
    - 每次成功发布事件均续期活跃轮空闲期限。若生产者崩溃或静默超过 `ActiveRunIdleTimeout` 仍未发终态事件（控制面 Worker Lease 上线前的最小兜底，上线后与租约机制复用同一路径），后台清扫器自动追加一条终态事件（`type: "run_failed"`, `payload: {"reason":"idle_timeout"}`），扇出给订阅者并将 `active_run_start_seq` 归零，防止死流永久锁死内存。生产者空闲等待下游慢工具时可发送轻量心跳或状态事件续期。
 3. **三层硬字节配额（封死大包与内存膨胀）**：
    - `MaxEventBytes`（默认 `256 KiB`）：限制单次 `PublishRequest` 的载荷字节数，入口处拦截，超限返回 `413`（`ErrEventTooLarge`）；
-   - `MaxActiveRunBytes`（默认 `16 MiB` / 会话）：限制当前锁定活跃区（`seq >= active_run_start_seq`）累计保留字节数（足以容纳 **50,000+ 条**流式 Token / 工具 JSON 碎片事件，同时在异常 Worker 死循环狂吐事件时以 `413 ErrActiveRunQuotaExceeded` 熔断防 OOM）。**终态事件（`run_finished` / `run_failed` / `run_interrupted`）豁免此配额检查**（自身仍受 `MaxEventBytes` 限制），保证超限后生产者仍能正常结束本轮；
+   - `MaxActiveRunBytes`（默认 `16 MiB` / 会话）：限制当前锁定活跃区（`seq >= active_run_start_seq`，连同本轮待处理的控制命令，§5.3）累计保留字节数（足以容纳 **50,000+ 条**流式 Token / 工具 JSON 碎片事件，同时在异常 Worker 死循环狂吐事件时以 `413 ErrActiveRunQuotaExceeded` 熔断防 OOM）。**终态事件（`run_finished` / `run_failed` / `run_interrupted`）与 `cancel` 命令豁免此配额检查**（自身仍受 `MaxEventBytes` 限制），保证超限后生产者仍能正常结束本轮、用户仍能取消本轮；
    - `MaxHistoryBytes`（默认 `8 MiB` / 会话）+ `HistoryTTL`（默认 `15m`）：仅对已完结历史区事件执行 FIFO 淘汰，推进 `earliest_seq`。
 
 ### 1.4 每会话独立 `epoch` 与 `MetaTTL`
@@ -58,6 +58,7 @@
 - `PublishRequest` 提供可选字段 `idempotency_key`（同一会话内保留 `5m` 时间窗，独立于 `HistoryTTL`；索引存放在会话 Actor 中，Actor 被空闲驱逐时随之丢弃，因此 `IdleSessionTTL`（默认 `30m`）不应小于该时间窗）。
 - 重复 `idempotency_key` 直接返回首次提交的 `{seq, epoch, deduplicated: true}` 且不再扇出（不比对请求体内容，与 NATS `Nats-Msg-Id` 及 Centrifugo `idempotency_key` 语义一致）。
 - **原子性红线**：`idempotency_key` 与 `sessionActor` 内存状态（`latest_seq`、`active_run_start_seq`、会话状态）必须在 `Storage.Append` **成功之后**才更新；存储写入失败时内存零变更，调用方使用相同 `idempotency_key` 重试可正常提交。
+- **查重先于 Run 互斥与栅栏**：控制命令（§5.3）使用独立的 `idempotency_key` 索引。查重在 Run 互斥与栅栏检查之前执行，因此首次已提交的 `run_started` 或命令在重试时返回 `deduplicated`，而不是 `409`（例如本轮已被取消结束后，UI 重试同一 `cancel`）。
 - **没有独立的元数据写入**：会话状态（`state`、`active_run_start_seq`、最近一轮）由 `Storage.Append` 与事件在同一次提交里原子写入（Redis 中为同一个 Lua 脚本），不再有 best-effort 的 `SaveMeta`；`Inspect` / `ListSessions` 直接读 Storage。
 
 ---
@@ -122,21 +123,55 @@ data: {"reason":"cursor_expired","requested_epoch":"9f8e7d6c5b4a","requested_seq
 | :--- | :--- | :--- |
 | **1. 后台 Worker 暴毙监管** | ❌ 不感知发布者死活；Worker OOM 崩溃后前端永久卡在“思考中”。 | ✅ **内置 Worker 心跳租约（Lease）**：失联超时自动封存当前活跃轮、置为 `failed (worker_lost)` 并广播终态。 |
 | **2. 人工审批防重门禁** | ❌ 多端同时点“批准”仅被当作两条普通消息转发，业务需自建分布式锁。 | ✅ **一等公民 `WaitingApproval` 原子锁**：按 `interrupt_id` 执行 CAS 幂等解锁，多端连点全局严格仅放行首次。 |
-| **3. 反向运行干预信道** | ❌ 单向下行推送为主，停止与插话需业务后端自建信令队列处理竞态。 | ✅ **双向非对称控制流**：内置面向后台 Worker 的控制订阅信道，原生支持 `Cancel`（立即停机）与 `Steer`（插话排队）。 |
-| **4. 同会话并发防撞** | ❌ 同一频道允许任意多发布者并发混推。 | ✅ **内置 Run 互斥策略**：同一 `session_id` 并发触发时原生支持 `reject` / `interrupt` / `enqueue`。 |
+| **3. 反向运行干预信道** | ❌ 单向下行推送为主，停止与插话需业务后端自建信令队列处理竞态。 | ✅ **双向非对称控制流**：内置面向后台 Worker 的控制订阅信道，原生支持 `Cancel`（立即停机）与 `Steer`（插话排队）（Phase 2b-1 已实现，§5.3）。 |
+| **4. 同会话并发防撞** | ❌ 同一频道允许任意多发布者并发混推。 | ✅ **内置 Run 互斥策略**：同一 `session_id` 并发触发时原生 `reject`，并以可选 `run_id` 栅栏隔离过期 Worker（Phase 2b-1 已实现，§5.1–§5.2）；`interrupt` / `enqueue` 见 Phase 2b-2。 |
 | **5. 未落库长任务防截断** | ⚠️ 纯固定大小/TTL 滑窗，单轮海量 Token 易把正在生成的头部挤丢。 | ✅ **分段水位锁定（`active_run_start_seq`）**：滑动淘汰只清已完结轮次，运行中未落库事件全程锁定免截断。 |
 
 ---
 
-## 5. 演进路线图（Phase 2 $\rightarrow$ Phase 3）
+## 5. 有状态控制面 Phase 2b-1：Run 互斥、`run_id` 栅栏与命令信道
+
+借鉴 OpenAI Codex 的 SQ/EQ 双队列：事件流（EQ，Worker → 客户端）即已有的会话事件流；新增的命令流（SQ，客户端 → Worker）是同一会话的第二条有序日志。两条日志共用同一个 `epoch`、同一套游标分类、补发与 SSE 帧格式，只有日志本身不同。
+
+### 5.1 Run 互斥：只做 `reject`，判定下沉到 `Storage.Append`
+- 同一会话同时只允许一轮运行：运行中再次收到 `run_started` 返回 `409 active_run_exists`，什么也不提交。
+- **判定放在存储层的运行状态机里**（而不是在 Broker Actor 里镜像运行状态后再判断）：判定、分配 `seq` 与写入运行状态是同一次提交（Redis 中为同一个 Lua 脚本的一个分支），没有跨层的"先查后写"竞态，也不需要在 Actor 中重复保存运行状态。
+- **`idempotency_key` 查重先于判定**：首次已提交的 `run_started` 在重试时返回 `deduplicated`，不会被自己的那一轮拒绝。
+- **`interrupt` 推迟到 Phase 2b-2**：服务端"新轮顶替旧轮"需要在一次提交中写三件事（封存旧轮、通知旧 Worker、开新轮），即多 `seq` 的 `Append`；且只有旧 Worker 携带 `run_id` 栅栏时才安全。客户端今天即可组合出同样效果：`cancel` → 等待 `run_interrupted` → `run_started`。Phase 2b-2 的 `interrupt` / `enqueue` 将作为同一个策略字段，在同一处判定分支中读取。
+
+### 5.2 可选 `run_id` 栅栏（Fencing）
+- `run_started` 携带的 `run_id` 成为 `active_run_id`；之后携带 `run_id` 的事件只会提交进这一轮：无活跃轮返回 `409 no_active_run`，`run_id` 不符返回 `409 run_mismatch`。**终态事件同样受栅栏约束**，因此被取消或被封存后"醒来"的过期 Worker 无法结束、也无法污染新的一轮。
+- 不带 `run_id` 的事件完全保持原有语义（100% 向后兼容）。
+- 存储为一轮内的每个事件盖上该轮的 `run_id`（`Event.run_id`），客户端无需解析载荷即可知道事件属于哪一轮、命令应发给哪一轮。
+
+### 5.3 命令信道（SQ）：存储在 `hotwindow`，按轮限定
+- **为什么放进 `Storage` 而不是只放在 `sessionActor` 内存里**：命令的目标校验（是否有活跃轮、`run_id` 是否匹配）与运行状态在同一次提交中原子完成；命令序号由存储分配，在会话 `epoch` 内单调、Actor 重建也不回退，`Last-Event-ID` 续传与 §3 游标分类原样复用；Phase 3 的 `RedisStorage` 只需第二个 Stream key 加同一个 meta hash，多实例下 `POST /commands` 与 Worker 的订阅落在不同实例也不会丢失。
+- **按轮限定的窗口**：命令日志只保存当前活跃轮的命令；每次结束一轮（Worker 终态事件或空闲封存）都清空这些命令并保留计数器。于是 Worker 无游标的全新订阅会补发本轮全部命令——**Worker 打开命令流之前就已发出的 `cancel` 也不会丢失**；新一轮的 Worker 永远看不到旧命令；命令无需 TTL。
+- **配额**：命令与本轮事件共享 `MaxActiveRunBytes`；`cancel` 豁免，与终态事件豁免同理。
+- **不续期空闲计时**：命令不改变 `updated_at`（活跃轮空闲计时的依据），持续发送 `steer` 也无法让已失联 Worker 的运行永远挂着。
+- **开放词汇**：`type` 为任意非空字符串（空 `type` 返回 `400 invalid_request`），`cancel` 与 `steer` 是标准类型；服务端只赋予 `cancel` 配额豁免这一语义，其余由 Worker 解释。Phase 2b-2 的 `approval_resolved` 将在 `AppendCommand` 的同一处前置校验中做 `interrupt_id` CAS。
+- 命令流对客户端同样可读：其它设备可以订阅命令流来显示"已请求停止"。
+
+### 5.4 Worker 行为约定（参考实现 `cmd/simworker`）
+1. 先携带 `run_id` 发布 `run_started`（`409 active_run_exists` 表示已有别的轮在运行），之后每次发布都携带 `run_id`；任何 `409` 都表示自己已被栅栏隔离，直接停止，不再发终态事件。
+2. 无游标打开 `GET /v1/sessions/{id}/commands/stream`，断线后以 `Last-Event-ID` 续传，跳过已处理的命令与其它轮的命令。
+3. `cancel`：立即停机（取消上下文），发布 `run_interrupted {"reason":"cancelled"}`；`steer`：在下一轮输出边界发布为 `user_message`，继续同一轮，不丢弃活跃轮。
+
+---
+
+## 6. 演进路线图（Phase 2 $\rightarrow$ Phase 3）
 
 ### Phase 2a：纯事件游标热窗口底座重构（数据面）
 - 将双速字符串归并精简为统一载荷透明 `Event`（`<epoch>:<seq>`，每帧业务事件携带 `id:`）；
 - 落地每会话独立 `epoch` + `MetaTTL`、分段水位锁定（`active_run_start_seq` + `ActiveRunIdleTimeout`）、三层硬字节配额（`MaxEventBytes` / `MaxActiveRunBytes` / `MaxHistoryBytes` + `HistoryTTL`）、`idempotency_key` 去重及 `event: cursor_reset` 断层协议。
 
-### Phase 2b：有状态 Agent 会话控制面（核心壁垒）
-- 同会话 Run 并发互斥策略（`reject` / `interrupt` / `enqueue`）；
-- 面向后台 Worker 的反向控制流接口（实时下发 `Cancel`、`Steer`、`ApprovalResolved`）；
+### Phase 2b-1：Run 互斥、`run_id` 栅栏与命令信道（已实现，§5）
+- 同会话 Run 并发互斥（`reject`，`409 active_run_exists`）与可选 `run_id` 栅栏（`no_active_run` / `run_mismatch`）；
+- 面向后台 Worker 的可续传命令流（`POST /commands` + `GET /commands/stream`），标准 `cancel` / `steer`，`cmd/simworker` 完整示范。
+
+### Phase 2b-2：有状态 Agent 会话控制面（核心壁垒）
+- 同会话 Run 并发策略 `interrupt` / `enqueue`；
+- 命令流上的 `ApprovalResolved`（`approval_resolved`）；
 - `WaitingApproval` + `interrupt_id` 原子 CAS 幂等审批门禁；
 - Worker 心跳租约（Lease Timeout）与失联自动判死收尾。
 

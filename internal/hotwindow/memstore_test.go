@@ -60,9 +60,12 @@ func newWriter(t *testing.T, s *MemoryStorage, id string) *writer {
 	return &writer{t: t, s: s, id: id}
 }
 
+func payloadOf(n int) json.RawMessage {
+	return json.RawMessage(`"` + strings.Repeat("x", max(n-2, 0)) + `"`)
+}
+
 func (w *writer) append(eventType string, payloadLen int) (model.SessionMeta, error) {
-	payload := json.RawMessage(`"` + strings.Repeat("x", max(payloadLen-2, 0)) + `"`)
-	_, info, err := w.s.Append(context.Background(), w.id, eventType, payload)
+	_, info, err := w.s.Append(context.Background(), w.id, model.Entry{Type: eventType, Payload: payloadOf(payloadLen)})
 	return info, err
 }
 
@@ -104,10 +107,10 @@ func TestAppendContractAndReadAfter(t *testing.T) {
 	now := time.Now().UTC()
 	s := NewMemoryStorage(WithEpochSource(fixedEpochs("ep-1")), WithClock(func() time.Time { return now }))
 
-	if _, _, err := s.Append(ctx, "a", "msg", nil); !errors.Is(err, ErrStreamNotFound) {
+	if _, _, err := s.Append(ctx, "a", model.Entry{Type: "msg"}); !errors.Is(err, ErrStreamNotFound) {
 		t.Fatalf("append before EnsureStream: want ErrStreamNotFound, got %v", err)
 	}
-	if _, _, err := s.Append(ctx, "", "msg", nil); !errors.Is(err, ErrInvalidSessionID) {
+	if _, _, err := s.Append(ctx, "", model.Entry{Type: "msg"}); !errors.Is(err, ErrInvalidSessionID) {
 		t.Fatalf("empty session: want ErrInvalidSessionID, got %v", err)
 	}
 	info, err := s.EnsureStream(ctx, "a")
@@ -115,7 +118,7 @@ func TestAppendContractAndReadAfter(t *testing.T) {
 		t.Fatalf("new stream: %+v err=%v", info, err)
 	}
 	for want := uint64(1); want <= 5; want++ {
-		ev, info, err := s.Append(ctx, "a", "msg", json.RawMessage(`{"n":1}`))
+		ev, info, err := s.Append(ctx, "a", model.Entry{Type: "msg", Payload: json.RawMessage(`{"n":1}`)})
 		if err != nil || ev.Seq != want || ev.Epoch != "ep-1" || ev.Type != "msg" || !ev.CreatedAt.Equal(now) || info.LatestSeq != want {
 			t.Fatalf("append %d: event=%+v info=%+v err=%v", want, ev, info, err)
 		}
@@ -146,17 +149,103 @@ func TestRunStateMachine(t *testing.T) {
 		{"msg", 0, model.StateIdle},
 		{model.TypeRunFinished, 0, model.StateIdle},
 		{model.TypeRunStarted, 3, model.StateRunning},
-		{model.TypeRunStarted, 3, model.StateRunning},
 		{"assistant_delta", 3, model.StateRunning},
 		{model.TypeRunFailed, 0, model.StateFailed},
 		{"msg", 0, model.StateFailed},
-		{model.TypeRunStarted, 8, model.StateRunning},
+		{model.TypeRunStarted, 7, model.StateRunning},
 		{model.TypeRunInterrupted, 0, model.StateInterrupted},
 	}
 	for i, st := range steps {
 		if info := w.must(st.eventType, 2); info.ActiveRunStartSeq != st.pin || info.State != st.state {
 			t.Fatalf("step %d (%s): pin=%d state=%s, want pin=%d state=%s", i+1, st.eventType, info.ActiveRunStartSeq, info.State, st.pin, st.state)
 		}
+	}
+}
+
+func TestRunGuardAndFencing(t *testing.T) {
+	ctx := context.Background()
+	w := newWriter(t, NewMemoryStorage(), "fence")
+	steps := []struct {
+		eventType, runID string
+		err              error
+		stamped, active  string
+	}{
+		{"assistant_delta", "run_a", ErrNoActiveRun, "", ""},
+		{"msg", "", nil, "", ""},
+		{model.TypeRunStarted, "run_a", nil, "run_a", "run_a"},
+		{model.TypeRunStarted, "run_a", ErrActiveRunExists, "", ""},
+		{model.TypeRunStarted, "", ErrActiveRunExists, "", ""},
+		{"assistant_delta", "run_b", ErrRunMismatch, "", ""},
+		{model.TypeRunFinished, "run_b", ErrRunMismatch, "", ""},
+		{"assistant_delta", "", nil, "run_a", "run_a"},
+		{"assistant_delta", "run_a", nil, "run_a", "run_a"},
+		{model.TypeRunFinished, "run_a", nil, "run_a", ""},
+		{model.TypeRunFinished, "run_a", ErrNoActiveRun, "", ""},
+		{model.TypeRunStarted, "", nil, "", ""},
+		{"assistant_delta", "run_a", ErrRunMismatch, "", ""},
+	}
+	for i, st := range steps {
+		ev, info, err := w.s.Append(ctx, w.id, model.Entry{Type: st.eventType, RunID: st.runID})
+		if !errors.Is(err, st.err) || ev.RunID != st.stamped || info.ActiveRunID != st.active {
+			t.Fatalf("step %d (%s run_id=%q): err=%v stamped=%q active=%q, want err=%v stamped=%q active=%q",
+				i+1, st.eventType, st.runID, err, ev.RunID, info.ActiveRunID, st.err, st.stamped, st.active)
+		}
+	}
+	if _, info := w.window(); info.LatestSeq != 6 || info.ActiveRunStartSeq != 6 {
+		t.Fatalf("rejected appends must not consume a seq: %+v", info)
+	}
+}
+
+func TestCommandLog(t *testing.T) {
+	ctx := context.Background()
+	runSize := func(eventType string, payloadLen int) int64 { return size(eventType, payloadLen) + int64(len("run_a")) }
+	s := NewMemoryStorage(WithRetention(Retention{MaxActiveRunBytes: runSize(model.TypeRunStarted, 2) + 2*runSize(model.TypeSteer, 100)}))
+	w := newWriter(t, s, "cmd")
+	command := func(cmdType, runID string) (model.Event, error) {
+		ev, _, err := s.AppendCommand(ctx, w.id, model.Entry{Type: cmdType, RunID: runID, Payload: payloadOf(100)})
+		return ev, err
+	}
+
+	if _, err := command(model.TypeCancel, ""); !errors.Is(err, ErrNoActiveRun) {
+		t.Fatalf("a command needs an active run, got %v", err)
+	}
+	if _, _, err := s.Append(ctx, w.id, model.Entry{Type: model.TypeRunStarted, RunID: "run_a", Payload: payloadOf(2)}); err != nil {
+		t.Fatalf("run_started: %v", err)
+	}
+	for _, runID := range []string{"run_a", ""} {
+		if ev, err := command(model.TypeSteer, runID); err != nil || ev.RunID != "run_a" {
+			t.Fatalf("steer run_id=%q: %+v err=%v, want it stamped with run_a", runID, ev, err)
+		}
+	}
+	if _, err := command(model.TypeSteer, "run_b"); !errors.Is(err, ErrRunMismatch) {
+		t.Fatalf("want ErrRunMismatch, got %v", err)
+	}
+	if _, err := command(model.TypeSteer, ""); !errors.Is(err, ErrActiveRunQuotaExceeded) {
+		t.Fatalf("commands share MaxActiveRunBytes with the run, got %v", err)
+	}
+	if ev, err := command(model.TypeCancel, ""); err != nil || ev.Seq != 3 {
+		t.Fatalf("cancel must be exempt from the quota: %+v err=%v", ev, err)
+	}
+	if _, err := w.append("d", 2); !errors.Is(err, ErrActiveRunQuotaExceeded) {
+		t.Fatalf("pending commands count against the run's events, got %v", err)
+	}
+	cmds, info, err := s.ReadCommandsAfter(ctx, w.id, 1)
+	if err != nil || len(cmds) != 2 || cmds[0].Seq != 2 || info.CommandEarliestSeq != 1 || info.CommandLatestSeq != 3 {
+		t.Fatalf("ReadCommandsAfter(1) = %+v %+v err=%v", cmds, info, err)
+	}
+
+	if info := w.must(model.TypeRunFinished, 2); info.CommandEarliestSeq != 4 || info.CommandLatestSeq != 3 {
+		t.Fatalf("the end of a run must drop its commands and keep the counter: %+v", info)
+	}
+	if cmds, _, _ := s.ReadCommandsAfter(ctx, w.id, 0); len(cmds) != 0 {
+		t.Fatalf("commands of a finished run must be gone: %+v", cmds)
+	}
+	if _, err := command(model.TypeCancel, "run_a"); !errors.Is(err, ErrNoActiveRun) {
+		t.Fatalf("want ErrNoActiveRun after the run ended, got %v", err)
+	}
+	w.must(model.TypeRunStarted, 2)
+	if ev, err := command(model.TypeCancel, ""); err != nil || ev.Seq != 4 || ev.RunID != "" {
+		t.Fatalf("next run's command must continue the counter: %+v err=%v", ev, err)
 	}
 }
 
@@ -314,7 +403,7 @@ func TestAppendCopiesPayload(t *testing.T) {
 		t.Fatalf("EnsureStream: %v", err)
 	}
 	payload := json.RawMessage(`{"text":"original"}`)
-	if _, _, err := s.Append(ctx, "copy", "t", payload); err != nil {
+	if _, _, err := s.Append(ctx, "copy", model.Entry{Type: "t", Payload: payload}); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 	payload[0] = 'X'

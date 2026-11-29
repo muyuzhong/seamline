@@ -2,7 +2,6 @@ package hotwindow
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"time"
 
@@ -13,6 +12,9 @@ var (
 	ErrInvalidSessionID       = errors.New("hotwindow: session_id must not be empty")
 	ErrStreamNotFound         = errors.New("hotwindow: session stream not found")
 	ErrActiveRunQuotaExceeded = errors.New("hotwindow: active run would exceed MaxActiveRunBytes")
+	ErrActiveRunExists        = errors.New("hotwindow: a run is already active")
+	ErrNoActiveRun            = errors.New("hotwindow: no active run")
+	ErrRunMismatch            = errors.New("hotwindow: run_id is not the active run")
 )
 
 const (
@@ -48,8 +50,10 @@ func (r Retention) normalized() Retention {
 type Storage interface {
 	EnsureStream(ctx context.Context, sessionID string) (model.SessionMeta, error)
 	Stream(ctx context.Context, sessionID string) (model.SessionMeta, bool, error)
-	Append(ctx context.Context, sessionID, eventType string, payload json.RawMessage) (model.Event, model.SessionMeta, error)
+	Append(ctx context.Context, sessionID string, e model.Entry) (model.Event, model.SessionMeta, error)
 	ReadAfter(ctx context.Context, sessionID string, afterSeq uint64) ([]model.Event, model.SessionMeta, error)
+	AppendCommand(ctx context.Context, sessionID string, e model.Entry) (model.Event, model.SessionMeta, error)
+	ReadCommandsAfter(ctx context.Context, sessionID string, afterSeq uint64) ([]model.Event, model.SessionMeta, error)
 	Touch(ctx context.Context, sessionIDs ...string) error
 	Sweep(ctx context.Context) error
 	List(ctx context.Context) ([]model.SessionMeta, error)

@@ -23,7 +23,10 @@ import (
 
 const defaultSimText = "Seamline gives every event the next monotonic cursor <epoch>:<seq> and pins the active run, so a disconnect or an F5 in the middle of a long answer resumes exactly at the next event."
 
-var errInterrupted = errors.New("interrupted")
+var (
+	errInterrupted = errors.New("interrupted")
+	errCancelled   = errors.New("cancelled")
+)
 
 type simConfig struct {
 	base     string
@@ -69,11 +72,15 @@ func main() {
 	defer stop()
 
 	last, err := runSimulation(ctx, cfg, logger)
-	if err != nil {
+	switch {
+	case errors.Is(err, errCancelled):
+		logger.Info("run cancelled", "run_id", cfg.runID)
+	case err != nil:
 		logger.Error("simulation failed", "run_id", cfg.runID, "error", err)
 		os.Exit(1)
+	default:
+		logger.Info("run finished", "run_id", cfg.runID, "seamline_cursor", last.Cursor().String())
 	}
-	logger.Info("run finished", "run_id", cfg.runID, "seamline_cursor", last.Cursor().String())
 }
 
 func newRunID() string {
@@ -85,33 +92,69 @@ func newRunID() string {
 }
 
 func runSimulation(ctx context.Context, cfg simConfig, logger *slog.Logger) (model.PublishResult, error) {
-	client := &http.Client{Timeout: 10 * time.Second}
-	pub := &publisher{client: client, endpoint: fmt.Sprintf("%s/v1/sessions/%s/events", cfg.base, url.PathEscape(cfg.session)), runID: cfg.runID, attempts: cfg.attempts}
-
+	session := cfg.base + "/v1/sessions/" + url.PathEscape(cfg.session)
+	pub := &publisher{client: &http.Client{Timeout: 10 * time.Second}, endpoint: session + "/events", runID: cfg.runID, attempts: cfg.attempts}
 	if _, err := pub.publish(ctx, model.TypeRunStarted, map[string]string{"run_id": cfg.runID}); err != nil {
 		return model.PublishResult{}, err
 	}
-	if _, err := pub.publish(ctx, "user_message", map[string]string{"role": "user", "content": cfg.prompt}); err != nil {
-		return model.PublishResult{}, pub.abort(err)
+
+	runCtx, cancel := context.WithCancelCause(ctx)
+	watcher := newCommandWatcher(session+"/commands/stream", cfg.runID, cancel, logger)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watcher.run(runCtx)
+	}()
+	err := streamRun(runCtx, pub, watcher.steers, cfg, logger)
+	if err != nil {
+		err = runFailure(ctx, runCtx, err)
 	}
-	chunks, toolArgs := chunkText(cfg.text), buildToolArgs(cfg.tools)
-	logger.Info("streaming run", "run_id", cfg.runID, "text_chunks", len(chunks), "tools", len(toolArgs), "delay", cfg.delay.String())
-	if err := streamRun(ctx, pub, chunks, toolArgs, cfg.delay); err != nil {
+	cancel(nil)
+	<-done
+	if err != nil {
 		return model.PublishResult{}, pub.abort(err)
 	}
 	return pub.publish(ctx, model.TypeRunFinished, map[string]string{"run_id": cfg.runID})
 }
 
-func streamRun(ctx context.Context, pub *publisher, chunks []string, toolArgs [][]string, delay time.Duration) error {
+func runFailure(ctx, runCtx context.Context, err error) error {
+	switch {
+	case errors.Is(context.Cause(runCtx), errCancelled):
+		return errCancelled
+	case ctx.Err() != nil:
+		return errInterrupted
+	default:
+		return err
+	}
+}
+
+func streamRun(ctx context.Context, pub *publisher, steers *steerQueue, cfg simConfig, logger *slog.Logger) error {
+	if _, err := pub.publish(ctx, "user_message", map[string]string{"role": "user", "content": cfg.prompt}); err != nil {
+		return err
+	}
+	chunks, toolArgs := chunkText(cfg.text), buildToolArgs(cfg.tools)
+	logger.Info("streaming run", "run_id", cfg.runID, "text_chunks", len(chunks), "tools", len(toolArgs), "delay", cfg.delay.String())
 	rounds := len(chunks)
 	for _, parts := range toolArgs {
 		rounds = max(rounds, len(parts))
 	}
 	for i := 0; i < rounds; i++ {
-		if i > 0 && !sleepWithContext(ctx, delay) {
+		if i > 0 && !sleepWithContext(ctx, cfg.delay) {
 			return errInterrupted
 		}
+		if err := publishSteers(ctx, pub, steers.drain()); err != nil {
+			return err
+		}
 		if err := publishRound(ctx, pub, i, chunks, toolArgs); err != nil {
+			return err
+		}
+	}
+	return publishSteers(ctx, pub, steers.drain())
+}
+
+func publishSteers(ctx context.Context, pub *publisher, texts []string) error {
+	for _, text := range texts {
+		if _, err := pub.publish(ctx, "user_message", map[string]any{"role": "user", "content": text, "steer": true}); err != nil {
 			return err
 		}
 	}

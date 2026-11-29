@@ -9,10 +9,10 @@ This file is the **single source of truth** for AI coding agents (Claude Code, C
 ## Project Map
 
 - `cmd/seamline/`: HTTP/SSE server entrypoint, CLI flags and graceful shutdown.
-- `cmd/simworker/`: CLI worker that publishes one simulated run with idempotency keys and retries.
+- `cmd/simworker/`: CLI worker that publishes one simulated run fenced by its `run_id`, with idempotency keys and retries, and follows `cancel` / `steer` from the command stream.
 - `internal/model/`: Domain and wire types shared by every layer.
-- `internal/hotwindow/`: The hot-window `Storage` interface (shaped for Redis) and the in-memory `MemoryStorage`: seq allocation, the run state machine, retention and byte quotas.
-- `internal/broker/`: Per-session actors: publish and fan-out, subscriptions with cursor classification and catch-up replay, idle run sealing, idempotency keys and the sweeper.
+- `internal/hotwindow/`: The hot-window `Storage` interface (shaped for Redis) and the in-memory `MemoryStorage`: two ordered logs per session (events and the active run's commands), seq allocation, the run state machine with its guard and `run_id` fencing, retention and byte quotas.
+- `internal/broker/`: Per-session actors with one feed per log: publish / submit and fan-out, subscriptions with cursor classification and catch-up replay, idle run sealing, idempotency keys and the sweeper.
 - `internal/server/`: REST + W3C SSE transport and error codes.
 - `docs/ARCHITECTURE.md`: Specification of the implemented data plane, down to files and internal functions: event model, hot window, commit consistency, zero-gap handoff proof sketch, lock hierarchy and SSE wire protocol.
 - `docs/DESIGN_V2.md`: **Authoritative Phase 2 / Phase 3 blueprint** — payload-opaque **pure monotonic event cursor (`<epoch>:<seq>`)**, per-session `epoch` + `MetaTTL`, pinned active-run byte ring buffer (`active_run_start_seq` + three-tier byte quotas), `idempotency_key`, `seamline_cursor` DB alignment, `event: cursor_reset`, and stateful Agent session control plane.
@@ -26,6 +26,7 @@ Consult the corresponding specification **before** modifying that subsystem:
 | Area Being Changed | Required Reference |
 | :--- | :--- |
 | Retention, runs, quotas, epochs, idempotency, `cursor_reset`, DB alignment, control plane, Redis | [`docs/DESIGN_V2.md`](docs/DESIGN_V2.md) |
+| The run guard, `run_id` fencing, or commands | [Runs, Fencing & Commands](docs/ARCHITECTURE.md#35-runs-fencing--commands) |
 | The publish path, run state, idle sealing, or `Storage` | [Commit & Failure Consistency](docs/ARCHITECTURE.md#4-commit--failure-consistency-model) |
 | Subscriptions, `Last-Event-ID`, or cursor handling | [Zero-Gap Catch-Up to Live Handoff](docs/ARCHITECTURE.md#5-catch-up-to-live-tailing-zero-gap-proof-sketch) |
 | Locks, actor lifetime, or the sweeper | [Concurrency, Lock Hierarchy & Pinning](docs/ARCHITECTURE.md#6-concurrency-lock-hierarchy--actor-pinning-model) |
@@ -68,17 +69,19 @@ Every change to Seamline **must** preserve the invariants below. When a change i
   ```
 - **Never** take the broker lock while holding a session lock, and **never** block on a session lock while holding the broker lock: storage I/O runs under the session lock, so a slow write on one session must not freeze the others. Background maintenance only try-locks sessions.
 - Storage is authoritative for session state: reads (`Inspect`, `ListSessions`, `CreateSession`) go to storage, not to in-memory actors.
-- An API call pins its session actor so idle eviction cannot drop it; an actor with an active run or with subscribers is never evicted. Background maintenance must never count as session activity.
+- An API call pins its session actor so idle eviction cannot drop it; an actor with an active run or with subscribers (of the event or the command stream) is never evicted. Background maintenance must never count as session activity.
 
 ### 3. Commit & State Mutation Invariant (`Storage.Append` Is the Point of No Return)
 - **One atomic commit:** `Storage.Append` assigns the next seq, applies the run state machine and the active-run quota, and writes the event **together with** the session state it leaves behind (`state`, `active_run_start_seq`, latest finished run). There is no separate metadata write.
-- **Nothing changes before the commit:** validation and the idempotency lookup change nothing; the broker's view of the session (latest seq, run pin, run idle timer, idempotency keys) changes only after `Append` succeeds. Why: a failed append must not consume a seq, move the run pin, or remember a key (the retry would be falsely deduplicated).
+- **Nothing changes before the commit:** validation and the idempotency lookup change nothing; the broker's view of the session (latest seq, run pin, run idle timer, idempotency keys) changes only after `Append` succeeds. Why: a failed append must not consume a seq, move the run pin, or remember a key (the retry would be falsely deduplicated). The idempotency lookup runs before the run guard, so a retried `run_started` or command whose first attempt committed is answered as deduplicated, never as a conflict.
 - **Point of no return:** once `Append` succeeds, mirror its result, fan the event out and record the `idempotency_key`; never return an error from `Publish` after that. Idle sealing (`run_failed {"reason":"idle_timeout"}`) goes through the same path.
-- **Runs are explicit:** only `run_started` while no run is active opens a run; `run_finished` / `run_failed` / `run_interrupted` while running end it; every other event (including terminal types outside a run) leaves the run as is.
-- **Retention (`hotwindow`):** never evict the active run (`seq >= active_run_start_seq`); the latest finished run ignores `MaxHistoryBytes` and expires `HistoryTTL` after its end; other history expires by `HistoryTTL`, or by `MaxHistoryBytes` while always keeping the newest event; the window stays contiguous. Retention never resets a stream's epoch or seq counter; only `MetaTTL` drops a stream, and the broker keeps the streams of its live sessions alive. `MaxActiveRunBytes` never rejects a terminal event.
+- **Runs are explicit, one at a time:** only `run_started` while no run is active opens a run; `run_started` while a run is active is rejected (`active_run_exists`); `run_finished` / `run_failed` / `run_interrupted` while running end it; every other event (including terminal types outside a run) leaves the run as is.
+- **Fencing is opt-in:** an event that names a `run_id` commits only into that active run (`no_active_run` / `run_mismatch` otherwise, terminal types included); an event without `run_id` is never fenced. Storage stamps every event of a run with the run's `run_id`. The guard and the fence run inside the same `Append` commit as the seq and the run state.
+- **Commands commit through storage:** `AppendCommand` checks the target (the active run, or the named `run_id`) and appends in one commit, with its own seq counter and idempotency namespace. The command log holds only the active run's commands: every run end drops them and keeps the counter. Commands count against `MaxActiveRunBytes` (`cancel` is exempt) and never move `updated_at`, the run idle clock, so they cannot keep a silent run alive.
+- **Retention (`hotwindow`):** never evict the active run (`seq >= active_run_start_seq`) or its commands; the latest finished run ignores `MaxHistoryBytes` and expires `HistoryTTL` after its end; other history expires by `HistoryTTL`, or by `MaxHistoryBytes` while always keeping the newest event; the window stays contiguous. Retention never resets a stream's epoch or seq counter; only `MetaTTL` drops a stream, and the broker keeps the streams of its live sessions alive. `MaxActiveRunBytes` never rejects a terminal event.
 
 ### 4. Zero-Gap Subscription Handoff
-- Register the subscriber and capture the snapshot `(epoch, latest seq, active_run_start_seq)` in **one** session critical section, so every live event is newer than the snapshot.
+- Register the subscriber and capture the snapshot `(epoch, latest seq, active_run_start_seq)` in **one** session critical section, so every live event is newer than the snapshot. The event stream and the command stream share this handoff, the cursor classification and the frames below; only the log differs.
 - Classify the cursor before any frame is sent: no cursor → fresh subscription (whole window, no reset); other epoch or a bare seq → `epoch_mismatch`; seq beyond the snapshot → `cursor_ahead`; next seq already evicted → `cursor_expired`. Never silently reset a cursor.
 - `cursor_reset` is sent at most once and only as the first frame; the retained window and live events follow on the same connection. A hole in the replay ends the subscription with `stream_error` `insufficient_state`, never a silent skip.
 

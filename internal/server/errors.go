@@ -16,6 +16,9 @@ const (
 	codeNotFound               = "not_found"
 	codeEventTooLarge          = "event_too_large"
 	codeActiveRunQuotaExceeded = "active_run_quota_exceeded"
+	codeActiveRunExists        = "active_run_exists"
+	codeNoActiveRun            = "no_active_run"
+	codeRunMismatch            = "run_mismatch"
 	codeBrokerClosed           = "broker_closed"
 	codeInternal               = "internal_error"
 )
@@ -39,6 +42,9 @@ var errorCodes = []struct {
 	{errBodyTooLarge, http.StatusRequestEntityTooLarge, codeEventTooLarge},
 	{broker.ErrEventTooLarge, http.StatusRequestEntityTooLarge, codeEventTooLarge},
 	{broker.ErrActiveRunQuotaExceeded, http.StatusRequestEntityTooLarge, codeActiveRunQuotaExceeded},
+	{broker.ErrActiveRunExists, http.StatusConflict, codeActiveRunExists},
+	{broker.ErrNoActiveRun, http.StatusConflict, codeNoActiveRun},
+	{broker.ErrRunMismatch, http.StatusConflict, codeRunMismatch},
 	{broker.ErrBrokerClosed, http.StatusServiceUnavailable, codeBrokerClosed},
 }
 

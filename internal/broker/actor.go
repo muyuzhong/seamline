@@ -2,7 +2,6 @@ package broker
 
 import (
 	"context"
-	"encoding/json"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,13 +13,11 @@ import (
 type sessionActor struct {
 	mu             sync.Mutex
 	sessionID      string
-	store          hotwindow.Storage
 	epoch          string
-	latestSeq      uint64
 	runStart       uint64
 	runActiveAt    time.Time
-	idem           idemIndex
-	subscribers    map[*subscriber]struct{}
+	events         feed
+	commands       feed
 	lastActiveNano atomic.Int64
 	pins           atomic.Int32
 }
@@ -28,13 +25,13 @@ type sessionActor struct {
 func newSessionActor(meta model.SessionMeta, store hotwindow.Storage, idemWindow time.Duration) *sessionActor {
 	return &sessionActor{
 		sessionID:   meta.SessionID,
-		store:       store,
 		epoch:       meta.Epoch,
-		latestSeq:   meta.LatestSeq,
 		runStart:    meta.ActiveRunStartSeq,
 		runActiveAt: meta.UpdatedAt,
-		idem:        idemIndex{window: idemWindow},
-		subscribers: make(map[*subscriber]struct{}),
+		events: newFeed(store.Append, store.ReadAfter,
+			func(m model.SessionMeta) uint64 { return m.EarliestSeq }, meta.LatestSeq, idemWindow),
+		commands: newFeed(store.AppendCommand, store.ReadCommandsAfter,
+			func(m model.SessionMeta) uint64 { return m.CommandEarliestSeq }, meta.CommandLatestSeq, idemWindow),
 	}
 }
 
@@ -56,64 +53,44 @@ func eventDelivery(ev model.Event) model.Delivery {
 	return model.Delivery{Kind: model.DeliveryEvent, Event: ev}
 }
 
-func (a *sessionActor) appendLocked(ctx context.Context, eventType string, payload json.RawMessage) (model.Event, error) {
-	ev, meta, err := a.store.Append(ctx, a.sessionID, eventType, payload)
+func (a *sessionActor) commitLocked(ctx context.Context, f *feed, e model.Entry) (model.Event, error) {
+	ev, meta, err := f.commit(ctx, a.sessionID, e)
 	if err != nil {
 		return model.Event{}, err
 	}
-	a.latestSeq, a.runStart = ev.Seq, meta.ActiveRunStartSeq
-	if a.runStart != 0 {
-		a.runActiveAt = ev.CreatedAt
-	}
-	a.fanOutLocked(eventDelivery(ev))
+	// UpdatedAt moves only with events, so commands never extend the run idle deadline.
+	f.head, a.runStart, a.runActiveAt = ev.Seq, meta.ActiveRunStartSeq, meta.UpdatedAt
+	f.fanOutLocked(eventDelivery(ev))
 	return ev, nil
 }
 
-func (a *sessionActor) fanOutLocked(d model.Delivery) {
-	for sub := range a.subscribers {
-		select {
-		case sub.live <- d:
-		default:
-			a.dropLocked(sub, ErrSlowSubscriber)
-		}
-	}
-}
-
-func (a *sessionActor) attachLocked(sub *subscriber) subSnapshot {
-	a.subscribers[sub] = struct{}{}
+func (a *sessionActor) attachLocked(f *feed, sub *subscriber) subSnapshot {
+	f.subscribers[sub] = struct{}{}
 	a.touch()
-	return subSnapshot{head: model.Cursor{Epoch: a.epoch, Seq: a.latestSeq}, runStart: a.runStart}
+	return subSnapshot{head: model.Cursor{Epoch: a.epoch, Seq: f.head}, runStart: a.runStart}
 }
 
-func (a *sessionActor) dropLocked(sub *subscriber, err error) {
-	delete(a.subscribers, sub)
-	// Fail before closing so the pump, woken by the close, reports the cause.
-	sub.fail(err)
-	close(sub.live)
-	sub.cancel()
-}
-
-func (a *sessionActor) detach(sub *subscriber) {
+func (a *sessionActor) detach(f *feed, sub *subscriber) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if _, ok := a.subscribers[sub]; ok {
-		a.dropLocked(sub, nil)
-	}
+	f.dropLocked(sub, nil)
 	a.touch()
 }
 
 func (a *sessionActor) closeSubscribers(err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for sub := range a.subscribers {
-		a.dropLocked(sub, err)
+	for _, f := range []*feed{&a.events, &a.commands} {
+		for sub := range f.subscribers {
+			f.dropLocked(sub, err)
+		}
 	}
 }
 
 func (a *sessionActor) subscriberCount() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return len(a.subscribers)
+	return len(a.events.subscribers)
 }
 
 func (a *sessionActor) evictable(now time.Time, idleTTL time.Duration) bool {
@@ -123,5 +100,6 @@ func (a *sessionActor) evictable(now time.Time, idleTTL time.Duration) bool {
 	}
 	defer a.mu.Unlock()
 	idle := now.Sub(time.Unix(0, a.lastActiveNano.Load())) > idleTTL
-	return idle && a.pins.Load() == 0 && len(a.subscribers) == 0 && a.runStart == 0
+	listening := len(a.events.subscribers) + len(a.commands.subscribers)
+	return idle && a.pins.Load() == 0 && listening == 0 && a.runStart == 0
 }

@@ -23,6 +23,16 @@ func (e *statusError) Error() string {
 	return fmt.Sprintf("status %d: %s", e.code, e.body)
 }
 
+func statusErrorOf(resp *http.Response) error {
+	raw, _ := io.ReadAll(resp.Body)
+	return &statusError{code: resp.StatusCode, body: strings.TrimSpace(string(raw))}
+}
+
+func fenced(err error) bool {
+	var se *statusError
+	return errors.As(err, &se) && se.code == http.StatusConflict
+}
+
 func retryable(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false
@@ -48,7 +58,7 @@ func (p *publisher) publish(ctx context.Context, eventType string, payload any) 
 		return model.PublishResult{}, err
 	}
 	p.n++
-	req := model.PublishRequest{Type: eventType, Payload: raw, IdempotencyKey: fmt.Sprintf("%s:%d", p.runID, p.n)}
+	req := model.PublishRequest{Type: eventType, RunID: p.runID, Payload: raw, IdempotencyKey: fmt.Sprintf("%s:%d", p.runID, p.n)}
 
 	for attempt := 1; ; attempt++ {
 		res, err := postEvent(ctx, p.client, p.endpoint, req)
@@ -62,13 +72,16 @@ func (p *publisher) publish(ctx context.Context, eventType string, payload any) 
 }
 
 func (p *publisher) abort(cause error) error {
-	eventType, reason := model.TypeRunFailed, cause.Error()
-	if errors.Is(cause, errInterrupted) {
-		eventType, reason = model.TypeRunInterrupted, "interrupted"
+	if fenced(cause) {
+		return cause
+	}
+	eventType := model.TypeRunFailed
+	if errors.Is(cause, errCancelled) || errors.Is(cause, errInterrupted) {
+		eventType = model.TypeRunInterrupted
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, _ = p.publish(ctx, eventType, map[string]string{"run_id": p.runID, "reason": reason})
+	_, _ = p.publish(ctx, eventType, map[string]string{"run_id": p.runID, "reason": cause.Error()})
 	return cause
 }
 
@@ -91,8 +104,7 @@ func postEvent(ctx context.Context, client *http.Client, endpoint string, pub mo
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
-		return model.PublishResult{}, &statusError{code: resp.StatusCode, body: strings.TrimSpace(string(raw))}
+		return model.PublishResult{}, statusErrorOf(resp)
 	}
 	var res model.PublishResult
 	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {

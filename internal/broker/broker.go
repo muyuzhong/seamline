@@ -19,6 +19,9 @@ var (
 	ErrInvalidInput           = errors.New("invalid publish request")
 	ErrEventTooLarge          = errors.New("event payload exceeds the maximum event size")
 	ErrActiveRunQuotaExceeded = hotwindow.ErrActiveRunQuotaExceeded
+	ErrActiveRunExists        = hotwindow.ErrActiveRunExists
+	ErrNoActiveRun            = hotwindow.ErrNoActiveRun
+	ErrRunMismatch            = hotwindow.ErrRunMismatch
 	ErrBrokerClosed           = errors.New("broker closed")
 )
 
