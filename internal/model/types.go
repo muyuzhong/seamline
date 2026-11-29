@@ -30,6 +30,14 @@ const (
 	TypeSteer  = "steer"
 )
 
+type RunPolicy string
+
+const (
+	RunPolicyReject    RunPolicy = "reject"
+	RunPolicyInterrupt RunPolicy = "interrupt"
+	RunPolicyEnqueue   RunPolicy = "enqueue"
+)
+
 func TerminalState(eventType string) (SessionState, bool) {
 	switch eventType {
 	case TypeRunFinished:
@@ -47,6 +55,7 @@ type Entry struct {
 	Type        string
 	RunID       string
 	InterruptID string
+	RunPolicy   RunPolicy
 	Payload     json.RawMessage
 }
 
@@ -68,6 +77,7 @@ type PublishRequest struct {
 	Type           string          `json:"type"`
 	RunID          string          `json:"run_id,omitempty"`
 	InterruptID    string          `json:"interrupt_id,omitempty"`
+	RunPolicy      RunPolicy       `json:"run_policy,omitempty"`
 	Payload        json.RawMessage `json:"payload,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 }

@@ -18,10 +18,10 @@ Streaming an AI agent's output over Server-Sent Events breaks the moment the use
 - **The active run is pinned:** between `run_started` and `run_finished` nothing of the run is evicted, so a page load in the middle of a long answer replays the whole run — the part that is not in your database yet.
 - **Explicit gaps:** a cursor from an older epoch, one that fell out of the window, or one ahead of the stream receives a `cursor_reset` first; nothing is skipped silently.
 - **Production guards:** byte quotas per event, per active run and per history, idle runs sealed with `run_failed`, `idempotency_key` deduplication for retries.
-- **Worker control plane:** one run per session (`409 active_run_exists`), optional `run_id` fencing so a stale worker can never write into or end a newer run, and a resumable command stream that delivers `cancel` / `steer` (or any custom command) to the worker of the active run.
+- **Worker control plane:** one run per session, chosen per `run_started` by `run_policy`: `reject` (default, `409 active_run_exists`), `interrupt` (atomically ends the active run with `run_interrupted {"reason":"preempted"}` and starts the new one) or `enqueue` (the call waits in a FIFO queue and starts right after the active run ends); optional `run_id` fencing so a stale worker can never write into or end a newer run, and a resumable command stream that delivers `cancel` / `steer` (or any custom command) to the worker of the active run.
 - **Human-in-the-loop & worker leases:** `approval_requested` opens one gate per `interrupt_id` (the session reads `waiting_approval`); the first `approval_resolved` for it wins, a second tab gets `409 approval_not_pending`. A worker that heartbeats holds a lease: it may wait for a human as long as it beats, and a crashed one is sealed within the lease TTL with `run_failed {"reason":"worker_lost"}`.
 
-> **一句话总结：** 每个事件进入会话就拿到单调递增的游标 `<epoch>:<seq>`，每帧 SSE 都带 `id:`；从 `run_started` 到终态事件之间的活跃轮绝不被淘汰，所以中途刷新也能补齐主库里还没有的半截内容；游标无法续接时显式发 `cursor_reset`，绝不静默丢帧。同一会话同时只允许一轮运行，Worker 通过可续传的命令流接收 `cancel` / `steer` / `approval_resolved`；审批按 `interrupt_id` 原子放行，多端连点只放行第一次；持有心跳租约的 Worker 可以无限等待人工审批，失联后在租约到期时被封存为 `worker_lost`。
+> **一句话总结：** 每个事件进入会话就拿到单调递增的游标 `<epoch>:<seq>`，每帧 SSE 都带 `id:`；从 `run_started` 到终态事件之间的活跃轮绝不被淘汰，所以中途刷新也能补齐主库里还没有的半截内容；游标无法续接时显式发 `cursor_reset`，绝不静默丢帧。同一会话同时只允许一轮运行，`run_policy` 决定新轮如何对待当前轮：默认 `reject` 拒绝，`interrupt` 在同一次提交中顶替当前轮，`enqueue` 排队并在当前轮结束后立即开始；Worker 通过可续传的命令流接收 `cancel` / `steer` / `approval_resolved`；审批按 `interrupt_id` 原子放行，多端连点只放行第一次；持有心跳租约的 Worker 可以无限等待人工审批，失联后在租约到期时被封存为 `worker_lost`。
 
 ---
 
@@ -120,6 +120,17 @@ curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands -H 'Content-Ty
 
 If the worker dies while it waits (for example `kill -9` on `bin/simworker`), its heartbeats stop and the run is sealed with `run_failed {"reason":"worker_lost"}` once the lease expires.
 
+Run policies decide what a second worker does while a run is active (each worker needs its own `--run-id`):
+
+```bash
+go run ./cmd/simworker --session demo-2 --run-id run_a --delay 300ms &
+go run ./cmd/simworker --session demo-2 --run-id run_b                         # 409 active_run_exists: "run fenced"
+go run ./cmd/simworker --session demo-2 --run-id run_b --run-policy enqueue    # waits, starts right after run_a ends
+go run ./cmd/simworker --session demo-2 --run-id run_c --run-policy interrupt  # run_a ends with run_interrupted {"reason":"preempted"}
+```
+
+A preempted worker learns at its next publish or heartbeat (`409 run_mismatch`) and stops without a terminal event.
+
 ### 3. Use the API with `curl`
 
 ```bash
@@ -135,6 +146,9 @@ curl -s -X POST http://localhost:8080/v1/sessions/chat-42/events \
 # A second run while run-1 is active → 409 active_run_exists; a stale run_id → 409 run_mismatch
 curl -s -X POST http://localhost:8080/v1/sessions/chat-42/events \
   -H 'Content-Type: application/json' -d '{"type":"run_started","run_id":"run-2"}'
+# … unless it asks to queue (the call returns once run-1 ends) or to preempt run-1
+#   -d '{"type":"run_started","run_id":"run-2","run_policy":"enqueue"}'
+#   -d '{"type":"run_started","run_id":"run-2","run_policy":"interrupt"}'
 
 # Commands for the worker of the active run (run_id optional), and the worker's resumable command stream
 curl -s -X POST http://localhost:8080/v1/sessions/chat-42/commands \
@@ -161,7 +175,7 @@ curl -N -H 'Last-Event-ID: <epoch>:2' http://localhost:8080/v1/sessions/chat-42/
 | `POST /v1/sessions` | Create a session stream (`201`). Optional `{"session_id":"..."}`. |
 | `GET /v1/sessions` | List sessions (`meta` with `epoch`, `state`, `earliest_seq`, `latest_seq`, `active_run_start_seq`, `active_run_id`, `pending_interrupt_ids`, `lease` `{"ttl_ms","expires_at"}`, `command_earliest_seq`, `command_latest_seq`; `subscriber_count`). |
 | `GET /v1/sessions/{id}` | Inspect one session (`200` / `404`). |
-| `POST /v1/sessions/{id}/events` | Publish `{"type","run_id","interrupt_id","payload","idempotency_key"}` → `{"epoch","seq","deduplicated"}`. `approval_requested` needs `interrupt_id`. `400` invalid, `409` `active_run_exists` / `no_active_run` / `run_mismatch`, `413` `event_too_large` / `active_run_quota_exceeded`. |
+| `POST /v1/sessions/{id}/events` | Publish `{"type","run_id","interrupt_id","run_policy","payload","idempotency_key"}` → `{"epoch","seq","deduplicated"}`. `approval_requested` needs `interrupt_id`. `run_policy` (`run_started` only): `reject` (default), `interrupt` (the run_started seq follows the `run_interrupted` of the preempted run) or `enqueue` (the call blocks until the active run ends); both need a `run_id`. `400` invalid, `409` `active_run_exists` / `run_not_interruptible` (the active run has no `run_id`) / `no_active_run` / `run_mismatch`, `413` `event_too_large` / `active_run_quota_exceeded`, `503` `broker_closed` (also for a queued call at shutdown). |
 | `GET /v1/sessions/{id}/stream` | Resumable SSE (`Last-Event-ID` header or `?after_seq=<epoch>:<seq>`). |
 | `POST /v1/sessions/{id}/commands` | Submit a command for the active run, same body → command cursor `{"epoch","seq","deduplicated"}`. `409` `no_active_run` / `run_mismatch`; `approval_resolved` needs a pending `interrupt_id` (`409 approval_not_pending`; use one `idempotency_key` per click). `cancel` and `approval_resolved` are exempt from `413 active_run_quota_exceeded`. |
 | `GET /v1/sessions/{id}/commands/stream` | Resumable SSE of the active run's commands; a fresh subscription replays every command of the run. |
@@ -194,7 +208,7 @@ make lint    # golangci-lint (includes gocognit <= 15)
 - **Phase 2a (implemented — Pure Event Cursor & Pinned-Run Hot Window):** Unify data events around a payload-opaque **monotonic event cursor (`<epoch>:<seq>`)** with per-session epochs (`MetaTTL`), **pinned active-run byte ring buffer** (`active_run_start_seq` exempting uncommitted runs from `HistoryTTL` / `MaxHistoryBytes` truncation, guarded by `MaxEventBytes` & `MaxActiveRunBytes`), `idempotency_key` deduplication, and explicit `event: cursor_reset` (`epoch_mismatch` / `cursor_expired` / `cursor_ahead`). See [`docs/DESIGN_V2.md`](docs/DESIGN_V2.md).
 - **Phase 2b-1 (implemented — Run Guard & Worker Control Channel):** One run per session (`409 active_run_exists`), optional `run_id` fencing (`no_active_run` / `run_mismatch`) with `run_id` stamped on every event of a run, and a run-scoped, resumable command stream (`POST /commands` + `GET /commands/stream`) for `cancel` / `steer` and custom commands. `simworker` follows both.
 - **Phase 2b-2 (implemented — Approval Gate & Worker Leases):** `approval_requested` / `approval_resolved` gates keyed by `interrupt_id` (parallel gates, `waiting_approval`, `409 approval_not_pending`), and opt-in heartbeat leases (`POST /heartbeat`) that replace the idle timeout and seal lost workers with `worker_lost`. `simworker` heartbeats and supports `--approval`.
-- **Phase 2b-3:** `interrupt` / `enqueue` run policies.
+- **Phase 2b-3 (implemented — Run Policies):** `run_policy` on `run_started`: `reject`, `interrupt` (one commit ends the active, fenced run with `run_interrupted {"reason":"preempted"}` and starts the new one) and `enqueue` (a FIFO queue in the session actor; the next run starts at the seq right after the run end, a caller that disconnects leaves the queue). `simworker` supports `--run-policy`.
 - **Phase 3 (Production Scale-Out):** Pluggable **Redis hot-window backend** (`Streams + EXPIRE` with transparent pipeline micro-batching; permanent history stays in client storage or business primary DBs), publisher/subscriber token auth, and `/metrics` observability.
 
 ---

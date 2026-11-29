@@ -79,12 +79,12 @@ func (h *handler) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		SessionID string `json:"session_id"`
 	}
 	if err := decodeOptionalJSON(w, r, createBodyLimit, &req); err != nil {
-		writeErr(w, err)
+		writeErr(w, r, err)
 		return
 	}
 	meta, err := h.broker.CreateSession(r.Context(), strings.TrimSpace(req.SessionID))
 	if err != nil {
-		writeErr(w, err)
+		writeErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, meta)
@@ -93,7 +93,7 @@ func (h *handler) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 func (h *handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	sessions, err := h.broker.ListSessions(r.Context())
 	if err != nil {
-		writeErr(w, err)
+		writeErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, sessions)
@@ -105,7 +105,7 @@ func (h *handler) handleInspectSession(w http.ResponseWriter, r *http.Request) {
 		err = errSessionNotFound
 	}
 	if err != nil {
-		writeErr(w, err)
+		writeErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
@@ -114,12 +114,12 @@ func (h *handler) handleInspectSession(w http.ResponseWriter, r *http.Request) {
 func (h *handler) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	var req model.HeartbeatRequest
 	if err := decodeJSON(w, r, publishEnvelopeBytes, &req); err != nil {
-		writeErr(w, err)
+		writeErr(w, r, err)
 		return
 	}
 	lease, err := h.broker.Heartbeat(r.Context(), r.PathValue("id"), req)
 	if err != nil {
-		writeErr(w, err)
+		writeErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, lease)
@@ -129,12 +129,12 @@ func (h *handler) publishWith(publish publishFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req model.PublishRequest
 		if err := decodeJSON(w, r, h.maxPublishBody, &req); err != nil {
-			writeErr(w, err)
+			writeErr(w, r, err)
 			return
 		}
 		res, err := publish(r.Context(), r.PathValue("id"), req)
 		if err != nil {
-			writeErr(w, err)
+			writeErr(w, r, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
@@ -145,17 +145,17 @@ func (h *handler) streamWith(subscribe subscribeFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sse, err := newSSEWriter(w)
 		if err != nil {
-			writeErr(w, err)
+			writeErr(w, r, err)
 			return
 		}
 		after, err := streamCursor(r)
 		if err != nil {
-			writeErr(w, err)
+			writeErr(w, r, err)
 			return
 		}
 		sub, err := subscribe(r.Context(), r.PathValue("id"), after)
 		if err != nil {
-			writeErr(w, err)
+			writeErr(w, r, err)
 			return
 		}
 		defer sub.Cancel()

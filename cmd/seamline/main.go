@@ -60,6 +60,7 @@ func main() {
 		KeepaliveInterval: *keepalive,
 	})
 
+	// No WriteTimeout: SSE streams and enqueued run_started calls stay open for as long as they wait.
 	httpServer := &http.Server{
 		Addr:              *addr,
 		Handler:           httpHandler,

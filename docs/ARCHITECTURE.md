@@ -19,7 +19,7 @@ Seamline is a **short hot window**, not a system of record: long-term history be
 - **Payload opacity:** payloads (`json.RawMessage`) are validated as JSON and stored and delivered byte-for-byte; the broker never concatenates or re-encodes them.
 - **No truncation of the active run:** between `run_started` and its terminal event nothing of the run is evicted, so a page load in the middle of a long run replays the whole run.
 - **Explicit discontinuity:** a cursor that cannot be continued gaplessly receives a `cursor_reset`; history is never skipped silently.
-- **One run at a time, fenced workers:** a second `run_started` is rejected, an optional `run_id` keeps a stale worker out of a newer run, and commands reach the worker of the active run on a resumable stream.
+- **One run at a time, fenced workers:** a second `run_started` is rejected, queued or preempts the active run, as its `run_policy` says; an optional `run_id` keeps a stale worker out of a newer run, and commands reach the worker of the active run on a resumable stream.
 - **Atomic approvals, live workers:** each `interrupt_id` is resolved exactly once, whatever the number of tabs; a leased run lives as long as its worker heartbeats and is sealed soon after it stops.
 - **Bounded memory, idempotent retries, cross-session isolation:** byte quotas per event, per active run and per history; `idempotency_key` deduplication; slow consumers and slow storage on one session never block others.
 
@@ -55,7 +55,9 @@ Seamline is a **short hot window**, not a system of record: long-term history be
 | :--- | :--- | :--- | :--- |
 | any non-run event | no run | no run | history |
 | `run_started` | no run | running, `active_run_start_seq = seq`, `active_run_id = run_id` | pinned |
-| `run_started` | running | rejected `409 active_run_exists`, nothing committed | — |
+| `run_started` (`run_policy` `reject`, the default) | running | rejected `409 active_run_exists`, nothing committed | — |
+| `run_started` (`run_policy` `interrupt`) | running, fenced by another `run_id` | one commit: `run_interrupted {"reason":"preempted"}` ends the old run (as any run end), then the new run opens | old run: latest finished run; new run: pinned |
+| `run_started` (`run_policy` `enqueue`) | running | the call waits; the commit that ends the run opens it at the next seq | pinned |
 | event with a `run_id` | no run | rejected `409 no_active_run` | — |
 | event with another `run_id` | running | rejected `409 run_mismatch` | — |
 | any non-terminal event | running | running | pinned |
@@ -101,13 +103,24 @@ Seamline is a **short hot window**, not a system of record: long-term history be
 A publish or a command may carry `idempotency_key`. Within `IdempotencyWindow` a repeat returns the original `{epoch, seq, deduplicated: true}` and is not fanned out. The key is recorded only after the commit succeeds. Content is not compared. Events and commands have separate indexes, so producer and client keys never collide. The lookup runs before the run guard and fencing, so a retry of a committed `run_started` or command is deduplicated even though the run state has moved on since. The index lives in the session actor and idle eviction (§6.3) drops it, so keep `IdleSessionTTL` (default 30m) at least `IdempotencyWindow`; otherwise a retry that arrives after the actor was evicted is committed again.
 
 ### 3.5 Runs, Fencing & Commands
-**Run guard.** At most one run is active per session. `Append` rejects `run_started` while a run is active with `ErrActiveRunExists` (`409 active_run_exists`), so the check, the seq and the run state are one commit. Run policies other than reject (`interrupt`, `enqueue`) are Phase 2b-3.
+**Run guard and run policies.** At most one run is active per session. `PublishRequest.run_policy` (valid only on `run_started`, never on a command: `400` otherwise) decides what a `run_started` does while a run `R` is active; without an active run every policy simply opens the run, and a `run_started` naming `R`'s own `run_id` is always `409 active_run_exists`. `interrupt` and `enqueue` need a `run_id` (`400`).
+
+| `run_policy` | `R` has a `run_id` | `R` has none |
+| :--- | :--- | :--- |
+| `reject` or empty | `409 active_run_exists` | `409 active_run_exists` |
+| `interrupt` | one `Append` commits `run_interrupted {"reason":"preempted"}` (stamped with `R`'s id) and the new `run_started`; the response carries the `run_started` seq | `409 run_not_interruptible` |
+| `enqueue` | the call waits in the actor's FIFO queue, then answers like any `run_started` | same |
+
+- **`interrupt` is one commit.** `runState.admit` reads the policy, so the guard, both seqs and both run transitions are one storage commit. `stream.preempt` checks the new run's quota first (a run end cannot be undone), then applies the ordinary run end and run start: `R`'s commands, pending approvals, lease and quota go exactly as at any run end, and `R` becomes the latest finished run. `Append` returns both events and `commitLocked` fans them out in order. `R` must carry a `run_id`, or its worker's events without one would land in the new run. The preempted worker is fenced: its next publish or heartbeat gets `409 run_mismatch`, so a silent leased worker learns within a third of its lease TTL.
+- **`enqueue` waits in the actor.** Storage refuses the start as for `reject`; the broker then queues the call (`enqueueLocked`) and blocks it, still pinned, until its turn, its caller leaving, or shutdown (`503 broker_closed`). Every commit that leaves no active run (a terminal event, idle or lease sealing) ends with `startQueuedLocked`: inside the same `actor.mu` section it starts waiters in FIFO order through `publishLocked` with each waiter's own context until one opens a run, so that `run_started` takes the seq right after the run end and no other start can slip in between (while the queue is non-empty a run is active). Each start first checks that the broker is still open (`ErrBrokerClosed` otherwise, so no run starts once `Close` has begun) and that the waiter's context is alive; a waiter whose start fails (for example `413 active_run_quota_exceeded`) gets that error and the next waiter is tried at once. An `interrupt` ends and opens a run in one commit and never hands off: queued runs keep waiting behind the interrupting run.
+- **Duplicates in the queue.** A queued `run_started` with the `run_id` of a waiter already queued is `409 active_run_exists`, unless both carry the same non-empty `idempotency_key`: then it is a retry (for example after a proxy gave up on a half-open connection) and takes over the first attempt's slot; the first attempt is answered `409 active_run_exists`, so a client still on that connection gets a real reply. The hand-off runs the idempotency lookup again, so a waiter whose key already committed is deduplicated instead of started twice.
+- **Caller liveness.** A waiter lives as long as its request context. `decodeJSON` reads every body to EOF, which starts `net/http`'s background read, so a client that hangs up cancels the context and leaves the queue at once (a half-open connection only once TCP keepalive notices it). The server sets no `WriteTimeout`; a client or proxy timeout shorter than the wait drops the call from the queue.
 
 **Fencing.** `PublishRequest.run_id` is optional; `runState.admit` decides inside `Append`:
 
 | Request | No active run | Active run `R` |
 | :--- | :--- | :--- |
-| `run_started` (any `run_id`) | opens the run, `active_run_id = run_id` (may be empty) | `409 active_run_exists` |
+| `run_started` (any `run_id`) | opens the run, `active_run_id = run_id` (may be empty) | per `run_policy` (above) |
 | other type, no `run_id` | committed as history | committed into `R` (unfenced) |
 | other type with `run_id` | `409 no_active_run` | `run_id == R`: committed; otherwise `409 run_mismatch` |
 
@@ -128,16 +141,16 @@ Terminal types are fenced like any other event, so a cancelled or sealed worker 
 
 ## 4. Commit & Failure Consistency Model
 
-`Publish` and `Submit` run under `actor.mu`, serializing one session while sessions run in parallel.
+`Publish` and `Submit` run under `actor.mu`, serializing one session while sessions run in parallel; an enqueued `run_started` releases it while it waits.
 
 ### 4.1 Pre-Commit Immutability
 Validation, `ctx.Err()` and the idempotency lookup change nothing. The actor (its `meta` mirror and each feed's `idem`) changes only after the commit succeeded. The run guard and fencing are part of the commit, not of validation: they read the run state that the same commit changes.
 
 ### 4.2 One Atomic Append
-`store.Append(ctx, sessionID, model.Entry{Type, RunID, InterruptID, Payload})` checks the run guard and the fence (§3.5), assigns the next seq, the stream's epoch and the event's `CreatedAt` from the storage clock (the one clock behind event timestamps, retention and `MetaTTL`), stamps `RunID`, keeps a private copy of the payload, applies the run state machine (§2) and the active-run quota, then writes the event and the session state together (a run end also drops the run's commands), applies retention, and returns the stored event with the session meta. `store.AppendCommand` is the same kind of commit on the command log: target check, the approval CAS, stamp, quota, append and release. `store.RenewLease` is a commit of the lease alone: target check, then the new deadline. The broker builds no commit of its own, so the state machine exists once, there is no second metadata write, and storage can never hold an event without its run bookkeeping; `Inspect`, `ListSessions` and `CreateSession` read storage directly. Stored events are immutable: `ReadAfter` and fan-out share them without copying.
+`store.Append(ctx, sessionID, model.Entry{Type, RunID, InterruptID, RunPolicy, Payload})` checks the run guard and the fence (§3.5), assigns the next seq, the stream's epoch and the event's `CreatedAt` from the storage clock (the one clock behind event timestamps, retention and `MetaTTL`), stamps `RunID`, keeps a private copy of the payload, applies the run state machine (§2) and the active-run quota, then writes the event and the session state together (a run end also drops the run's commands), applies retention, and returns the stored events in seq order (two for an `interrupt`: the preempted run's end and the new start) with the session meta. `store.AppendCommand` is the same kind of commit on the command log, returning its one event: target check, the approval CAS, stamp, quota, append and release. `store.RenewLease` is a commit of the lease alone: target check, then the new deadline. The broker builds no commit of its own, so the state machine exists once, there is no second metadata write, and storage can never hold an event without its run bookkeeping; `Inspect`, `ListSessions` and `CreateSession` read storage directly. Stored events are immutable: `ReadAfter` and fan-out share them without copying.
 
 ### 4.3 Point of No Return
-After a commit returns `nil`, `sessionActor.commitLocked` replaces the actor's `meta` with the `SessionMeta` the commit returned (feed heads via `feed.latest`, the run pin, `UpdatedAt` as the idle clock, the lease) and calls the feed's `fanOutLocked`; `publishLocked` then records the `idempotency_key` in the feed's index and returns success. `Heartbeat` runs `RenewLease` under the same `actor.mu` and replaces `meta` without a fan-out, so a renewal can never fall between the sealer's decision and its commit. Sealing (`sealIfExpiredLocked`) uses the same `commitLocked` path on the event feed: a run with a lease is sealed with `worker_lost` once `Lease.ExpiresAt` has passed, any other active run with `idle_timeout` once `UpdatedAt + ActiveRunIdleTimeout` has. An actor hydrated from storage starts from the same `SessionMeta`, so a run that was already silent keeps its idle deadline and a leased run its lease.
+After a commit returns `nil`, `sessionActor.commitLocked` replaces the actor's `meta` with the `SessionMeta` the commit returned (feed heads via `feed.latest`, the run pin, `UpdatedAt` as the idle clock, the lease) calls the feed's `fanOutLocked` for each event in seq order, and then `startQueuedLocked` (§3.5), which is a no-op unless the commit left no active run and calls are queued; `publishLocked` then records the `idempotency_key` in the feed's index and returns success. A hand-off is itself a `publishLocked`, so a started waiter's key is recorded like any other. `Heartbeat` runs `RenewLease` under the same `actor.mu` and replaces `meta` without a fan-out, so a renewal can never fall between the sealer's decision and its commit. Sealing (`sealIfExpiredLocked`) uses the same `commitLocked` path on the event feed: a run with a lease is sealed with `worker_lost` once `Lease.ExpiresAt` has passed, any other active run with `idle_timeout` once `UpdatedAt + ActiveRunIdleTimeout` has. An actor hydrated from storage starts from the same `SessionMeta`, so a run that was already silent keeps its idle deadline and a leased run its lease.
 
 ### 4.4 Failure Matrix
 
@@ -145,9 +158,11 @@ After a commit returns `nil`, `sessionActor.commitLocked` replaces the actor's `
 | :--- | :--- | :--- | :--- | :--- |
 | validation / quota rejects | unchanged | unchanged | nothing | fix the request or end the run |
 | approval CAS rejects (`409 approval_not_pending`) | unchanged | unchanged | nothing | none: another click resolved the gate (read it from the command stream) or the gate never existed |
-| run guard / fencing rejects (`409`) | unchanged | unchanged | nothing | none: another run owns the session, or this worker's run is over (a retry of a committed first attempt is deduplicated before the guard) |
+| run guard / fencing rejects (`409`) | unchanged | unchanged | nothing | none: another run owns the session (`run_not_interruptible`: end it with `cancel` or wait), or this worker's run is over (a retry of a committed first attempt is deduplicated before the guard) |
+| enqueued caller leaves before its turn | unchanged | waiter removed | nothing | enqueue again (at the back), or retry with the same key while the first attempt is still queued (keeps its slot) |
+| hand-off `Append` fails | unchanged | waiter answered with the error, the next waiter is tried | nothing | retry with the same key |
 | `Append` fails | unchanged | unchanged (seq not consumed, run pin unchanged, key not recorded) | nothing | commits normally with the same seq |
-| `Append` succeeds, client times out | event committed | applied | event delivered | same `idempotency_key` → original seq, no duplicate |
+| `Append` succeeds, client times out (also an enqueued caller that leaves after its run started) | event committed | applied | event delivered | same `idempotency_key` → original seq, no duplicate; an orphaned run is sealed by the idle timeout |
 | sealing `Append` fails | unchanged | run still active | nothing | sweeper retries next tick |
 | worker partitioned or crashed while leased | lease runs out | sealed | `run_failed {"reason":"worker_lost"}` | none: the worker's next heartbeat or fenced publish gets `409` and it stops without a terminal event |
 
@@ -190,7 +205,7 @@ Because the active run is pinned, `EarliestSeq <= active_run_start_seq` holds wh
 - **`Inspect` / `ListSessions`:** read storage; `subscriberCount` (event subscribers) looks up the actor under `b.mu.RLock()` and locks it after releasing `b.mu`.
 
 ### 6.3 Pinning & Idle Eviction
-API calls pin their actor and release it with `defer actor.unpin()` (which refreshes `lastActiveNano`). **The sweeper takes no pins and never refreshes `lastActiveNano`:** sealing works on a snapshot, and eviction runs on the same goroutine, never concurrently with it, and never removes an actor with an active run. An actor is evicted iff, while `actor.mu` is held via `TryLock()`: no pins, no subscribers on either feed, **no active run** (the actor owns the run's idle timer), and idle longer than `IdleSessionTTL`. Evicting an actor only drops the broker-side cache (including its idempotency index, §3.4); the stream stays in storage.
+API calls pin their actor and release it with `defer actor.unpin()` (which refreshes `lastActiveNano`); an enqueued `run_started` holds its pin while it waits. **The sweeper takes no pins and never refreshes `lastActiveNano`:** sealing works on a snapshot, and eviction runs on the same goroutine, never concurrently with it, and never removes an actor with an active run. An actor is evicted iff, while `actor.mu` is held via `TryLock()`: no pins, no subscribers on either feed, **no active run** (the actor owns the run's idle timer), and idle longer than `IdleSessionTTL`. Evicting an actor only drops the broker-side cache (including its idempotency index, §3.4); the stream stays in storage.
 
 ### 6.4 Sweeper Passes
 One goroutine (`sweepLoop`) runs two tickers:
@@ -230,26 +245,27 @@ Errors are `{"error": "...", "code": "..."}`.
 
 | Status | `code` | Cause |
 | :--- | :--- | :--- |
-| `400` | `invalid_request` | empty `type` (events and commands), `approval_requested` / `approval_resolved` without `interrupt_id`, a heartbeat without `run_id` or with `lease_ttl_ms < 0`, invalid JSON, malformed cursor, `POST /v1/sessions` body over 1 MiB |
+| `400` | `invalid_request` | empty `type` (events and commands), an unknown `run_policy`, a `run_policy` on another type or on a command, `interrupt` / `enqueue` without `run_id`, `approval_requested` / `approval_resolved` without `interrupt_id`, a heartbeat without `run_id` or with `lease_ttl_ms < 0`, invalid JSON (also trailing data after the JSON value), malformed cursor, `POST /v1/sessions` body over 1 MiB |
 | `404` | `not_found` | unknown session on `GET /v1/sessions/{id}` |
 | `413` | `event_too_large` | payload over `MaxEventBytes` or publish body over the request limit |
-| `409` | `active_run_exists` | `run_started` while a run is active (not deduplicated by `idempotency_key`) |
+| `409` | `active_run_exists` | `run_started` while a run is active under `reject`, or naming the active or an already queued `run_id`, or a queued attempt superseded by its retry (not deduplicated by `idempotency_key`) |
+| `409` | `run_not_interruptible` | `interrupt` while the active run has no `run_id` |
 | `409` | `no_active_run` | event with `run_id`, any command, or a heartbeat while no run is active |
 | `409` | `run_mismatch` | `run_id` is not the active run |
 | `409` | `approval_not_pending` | `approval_resolved` whose `interrupt_id` is not pending in the active run (already resolved with another key, or never requested) |
 | `413` | `active_run_quota_exceeded` | active run (events and commands) over `MaxActiveRunBytes`; never for terminal events, `cancel` or `approval_resolved` |
 | `500` | `internal_error` | unexpected storage error |
-| `503` | `broker_closed` | broker shutting down |
+| `503` | `broker_closed` | broker shutting down (also answers queued `enqueue` calls) |
 
-A request whose client is gone (`context.Canceled`) gets no response.
+Only a request whose own context is cancelled (its client is gone) gets no response; any other error, even one wrapping `context.Canceled`, is answered with its status and body, so a live request never ends in an empty `200`.
 
 ### 7.5 Command Stream, Heartbeat & Reference Worker
-`POST /v1/sessions/{id}/commands` takes the publish body `{"type","run_id","interrupt_id","payload","idempotency_key"}` with the same limits and answers `{"epoch","seq","deduplicated"}`, where `seq` is the command seq. `GET /v1/sessions/{id}/commands/stream` sends the frames of §7.2 for commands: `id: <epoch>:<seq>` with command seqs, `cursor_reset` (its `earliest_seq` / `latest_seq` are command seqs, `active_run_start_seq` keeps its event-log meaning with `0` for "the run is over"), `stream_error` and keepalives. A fresh subscription replays every command of the active run. Command and event cursors share the epoch, not the seq space.
+`POST /v1/sessions/{id}/commands` takes the publish body without `run_policy`, `{"type","run_id","interrupt_id","payload","idempotency_key"}`, with the same limits and answers `{"epoch","seq","deduplicated"}`, where `seq` is the command seq. `GET /v1/sessions/{id}/commands/stream` sends the frames of §7.2 for commands: `id: <epoch>:<seq>` with command seqs, `cursor_reset` (its `earliest_seq` / `latest_seq` are command seqs, `active_run_start_seq` keeps its event-log meaning with `0` for "the run is over"), `stream_error` and keepalives. A fresh subscription replays every command of the active run. Command and event cursors share the epoch, not the seq space.
 
 `POST /v1/sessions/{id}/heartbeat` takes `{"run_id","lease_ttl_ms"}` (body limit 16 KiB) and answers `200 {"ttl_ms","expires_at"}`, the lease in effect after the TTL default and cap; `GET /v1/sessions/{id}` shows the same object as `meta.lease`, next to `meta.pending_interrupt_ids`. A heartbeat writes no frame to either stream.
 
 Reference worker (`cmd/simworker`):
-1. Publish `run_started` with a `run_id`; `409 active_run_exists` means another run owns the session. Every later publish carries the `run_id`; any `409` (`no_active_run` / `run_mismatch`) means the worker is fenced: it stops without a terminal event.
+1. Publish `run_started` with a `run_id` and the `--run-policy`: under `reject` a `409 active_run_exists` means another run owns the session, `interrupt` preempts it, and under `enqueue` the call (sent without a client timeout) returns once the active run has ended. Every later publish carries the `run_id`; any `409` (`no_active_run` / `run_mismatch`) means the worker is fenced: it stops without a terminal event.
 2. Heartbeat from the run's context every third of the returned `ttl_ms`; a `409` fences the worker like a publish, other errors are retried on the next beat.
 3. Open the command stream without a cursor (it replays commands sent before the worker connected), keep the last `<epoch>:<seq>`, reconnect with `Last-Event-ID`, and skip commands already seen and commands of other runs.
 4. `cancel`: stop at once (context cancellation) and publish `run_interrupted {"reason":"cancelled"}`. `steer`: publish it as a `user_message` (`{"role":"user","content":…,"steer":true}`) at the next round boundary and keep streaming the same run.
@@ -261,7 +277,7 @@ Reference worker (`cmd/simworker`):
 
 - **Phase 2b-1 (implemented):** run guard (reject), `run_id` fencing and the run-scoped command log with its stream (§3.5, §7.5).
 - **Phase 2b-2 (implemented):** approval gates by `interrupt_id` (CAS inside `AppendCommand`) and worker heartbeat leases sealed with `worker_lost` (§3.5, §7.5).
-- **Phase 2b-3:** `interrupt` / `enqueue` run policies (one policy field read in `runState.admit`). `interrupt` relies on leases: a silent, preempted worker learns of it from its next heartbeat's `409`.
+- **Phase 2b-3 (implemented):** `run_policy` `reject` / `interrupt` / `enqueue` (§3.5): `interrupt` is a two-event `Append` read in `runState.admit`, `enqueue` a FIFO queue in the session actor handed off inside the run-ending critical section; a silent, preempted worker learns of it from its next heartbeat's `409`.
 - **Phase 3 — `RedisStorage`:** the `hotwindow.Storage` interface is shaped for Redis; storage owns the clock (`TIME` inside the script), so instances never stamp events with skewed local clocks:
   ```text
   EnsureStream  HSETNX meta e <epoch>; HGETALL meta; EXPIRE meta <MetaTTL>
@@ -270,6 +286,8 @@ Reference worker (`cmd/simworker`):
                 approval_requested in a run: ZADD pending <seq> <interrupt_id>,
                 event naming the leased run: HSET lease_until TIME+lease_ttl, ZADD deadlines lease_until <sid>,
                 on a run end DEL cmd pending (the counter stays in meta), HDEL lease_*, ZREM deadlines <sid>,
+                run_started with interrupt while a fenced run is active: the run-end branch with a run_interrupted,
+                then the run-start branch (two XADDs; every check, the new run's quota included, before any write),
                 XTRIM MINID <first evictable seq>, EXPIRE
   AppendCommand one Lua script: TIME, HGET pin/run_id → no_active_run / run_mismatch,
                 approval_resolved: ZSCORE pending <id> = nil → approval_not_pending (every check before any write:
@@ -282,4 +300,4 @@ Reference worker (`cmd/simworker`):
   Sweep         no-op (Redis expires keys; trimming happens inside Append)
   List          SCAN + HGETALL
   ```
-  The idempotency indexes and run idle timers live in the owning broker instance, and fan-out of both logs is in-process, so multi-instance deployments need session affinity, or moving them into Redis (keys, plus one PubSub channel per log). The lease is already in storage: `ZRANGEBYSCORE deadlines -inf <TIME>` finds expired leases from any instance without scanning actors, and since the sealer's decision and its commit can then run on different instances, the sealing script re-checks `lease_until < TIME` (a CAS) so a racing renewal wins. Keyspace notifications are not a substitute: they are fire-and-forget and expiry is lazy.
+  The idempotency indexes, the queue of enqueued runs and the run idle timers live in the owning broker instance, and fan-out of both logs is in-process, so multi-instance deployments need session affinity, or moving them into Redis (keys, plus one PubSub channel per log). In Redis the queue becomes a list of tickets that the run-ending script pops into the next `run_started`, kept alive by the instance that holds the blocked request, so the blocking `enqueue` contract stays. The lease is already in storage: `ZRANGEBYSCORE deadlines -inf <TIME>` finds expired leases from any instance without scanning actors, and since the sealer's decision and its commit can then run on different instances, the sealing script re-checks `lease_until < TIME` (a CAS) so a racing renewal wins. Keyspace notifications are not a substitute: they are fire-and-forget and expiry is lazy.

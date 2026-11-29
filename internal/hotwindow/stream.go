@@ -1,6 +1,7 @@
 package hotwindow
 
 import (
+	"encoding/json"
 	"slices"
 	"time"
 
@@ -8,6 +9,8 @@ import (
 )
 
 const eventOverheadBytes = 64
+
+var preemptedPayload = json.RawMessage(`{"reason":"preempted"}`)
 
 func eventSize(ev model.Event) int64 {
 	return int64(len(ev.Payload)+len(ev.Type)+len(ev.RunID)+len(ev.InterruptID)) + eventOverheadBytes
@@ -48,12 +51,25 @@ func (r runState) leased() bool {
 
 func (r runState) admit(e model.Entry) error {
 	switch {
-	case e.Type == model.TypeRunStarted && r.active():
-		return ErrActiveRunExists
-	case e.Type == model.TypeRunStarted || e.RunID == "":
+	case e.Type == model.TypeRunStarted:
+		return r.admitStart(e)
+	case e.RunID == "":
 		return nil
 	default:
 		return r.target(e.RunID)
+	}
+}
+
+func (r runState) admitStart(e model.Entry) error {
+	switch {
+	case !r.active():
+		return nil
+	case e.RunPolicy != model.RunPolicyInterrupt || e.RunID == r.id:
+		return ErrActiveRunExists
+	case r.id == "":
+		return ErrRunNotInterruptible
+	default:
+		return nil
 	}
 }
 
@@ -158,10 +174,31 @@ func (s *stream) expired(now time.Time) bool {
 	return now.Sub(s.touchedAt) > s.limits.MetaTTL
 }
 
-func (s *stream) append(e model.Entry, now time.Time) (model.Event, error) {
+func (s *stream) append(e model.Entry, now time.Time) ([]model.Event, error) {
 	if err := s.run.admit(e); err != nil {
-		return model.Event{}, err
+		return nil, err
 	}
+	if e.Type == model.TypeRunStarted && s.run.active() {
+		return s.preempt(e, now)
+	}
+	ev, err := s.commit(e, now)
+	if err != nil {
+		return nil, err
+	}
+	return []model.Event{ev}, nil
+}
+
+func (s *stream) preempt(e model.Entry, now time.Time) ([]model.Event, error) {
+	// A run end cannot be rolled back, so the new run's quota is checked first; neither commit can fail after it.
+	if eventSize(s.events.next(s.epoch, e, now)) > s.limits.MaxActiveRunBytes {
+		return nil, ErrActiveRunQuotaExceeded
+	}
+	ended, _ := s.commit(model.Entry{Type: model.TypeRunInterrupted, RunID: s.run.id, Payload: preemptedPayload}, now)
+	started, _ := s.commit(e, now)
+	return []model.Event{ended, started}, nil
+}
+
+func (s *stream) commit(e model.Entry, now time.Time) (model.Event, error) {
 	fenced := e.RunID != ""
 	if s.run.active() {
 		e.RunID = s.run.id
@@ -181,21 +218,21 @@ func (s *stream) append(e model.Entry, now time.Time) (model.Event, error) {
 	return ev, nil
 }
 
-func (s *stream) appendCommand(e model.Entry, now time.Time) (model.Event, error) {
+func (s *stream) appendCommand(e model.Entry, now time.Time) ([]model.Event, error) {
 	if err := s.run.admitCommand(e); err != nil {
-		return model.Event{}, err
+		return nil, err
 	}
 	e.RunID = s.run.id
 	ev := s.commands.next(s.epoch, e, now)
 	if !quotaExempt(ev.Type) && s.run.bytes+s.commands.bytes+eventSize(ev) > s.limits.MaxActiveRunBytes {
-		return model.Event{}, ErrActiveRunQuotaExceeded
+		return nil, ErrActiveRunQuotaExceeded
 	}
 	ev = s.commands.push(ev)
 	if ev.Type == model.TypeApprovalResolved {
 		s.run.pending = slices.DeleteFunc(s.run.pending, func(id string) bool { return id == ev.InterruptID })
 	}
 	s.touch(now)
-	return ev, nil
+	return []model.Event{ev}, nil
 }
 
 func (s *stream) renewLease(runID string, ttl time.Duration, now time.Time) error {

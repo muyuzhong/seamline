@@ -16,14 +16,17 @@ type sessionActor struct {
 	meta           model.SessionMeta
 	events         feed
 	commands       feed
+	queue          []*runWaiter
+	closed         <-chan struct{}
 	lastActiveNano atomic.Int64
 	pins           atomic.Int32
 }
 
-func newSessionActor(meta model.SessionMeta, store hotwindow.Storage, idemWindow time.Duration) *sessionActor {
+func newSessionActor(meta model.SessionMeta, store hotwindow.Storage, idemWindow time.Duration, closed <-chan struct{}) *sessionActor {
 	return &sessionActor{
 		sessionID: meta.SessionID,
 		meta:      meta,
+		closed:    closed,
 		events: newFeed(store.Append, store.ReadAfter,
 			func(m model.SessionMeta) uint64 { return m.EarliestSeq },
 			func(m model.SessionMeta) uint64 { return m.LatestSeq }, idemWindow),
@@ -52,13 +55,17 @@ func eventDelivery(ev model.Event) model.Delivery {
 }
 
 func (a *sessionActor) commitLocked(ctx context.Context, f *feed, e model.Entry) (model.Event, error) {
-	ev, meta, err := f.commit(ctx, a.sessionID, e)
+	evs, meta, err := f.commit(ctx, a.sessionID, e)
 	if err != nil {
 		return model.Event{}, err
 	}
 	a.meta = meta
-	f.fanOutLocked(eventDelivery(ev))
-	return ev, nil
+	for _, ev := range evs {
+		f.fanOutLocked(eventDelivery(ev))
+	}
+	// Handing off in the same critical section puts the next run_started right after the run end.
+	a.startQueuedLocked()
+	return evs[len(evs)-1], nil
 }
 
 func (a *sessionActor) attachLocked(f *feed, sub *subscriber) subSnapshot {

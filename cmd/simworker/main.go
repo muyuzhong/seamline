@@ -40,6 +40,7 @@ type simConfig struct {
 	attempts int
 	approval bool
 	leaseTTL time.Duration
+	policy   model.RunPolicy
 }
 
 func main() {
@@ -54,6 +55,7 @@ func main() {
 		attempts  = flag.Int("attempts", 3, "attempts per publish; retries reuse the idempotency key")
 		approval  = flag.Bool("approval", false, "after streaming, wait for an approval_resolved command for every tool call (implies --tools 1)")
 		leaseTTL  = flag.Duration("lease-ttl", 0, "lease TTL requested by every heartbeat (0 uses the server default)")
+		policy    = flag.String("run-policy", "", "run_started policy while another run is active: reject (default), interrupt or enqueue")
 	)
 	flag.Parse()
 
@@ -74,6 +76,7 @@ func main() {
 		attempts: max(*attempts, 1),
 		approval: *approval,
 		leaseTTL: max(*leaseTTL, 0),
+		policy:   model.RunPolicy(strings.TrimSpace(*policy)),
 	}
 	if cfg.session == "" {
 		logger.Error("session ID must not be empty")
@@ -87,6 +90,9 @@ func main() {
 	switch {
 	case errors.Is(err, errCancelled):
 		logger.Info("run cancelled", "run_id", cfg.runID)
+	case fenced(err):
+		logger.Warn("run fenced: another run owns the session", "run_id", cfg.runID, "error", err)
+		os.Exit(1)
 	case err != nil:
 		logger.Error("simulation failed", "run_id", cfg.runID, "error", err)
 		os.Exit(1)
@@ -107,7 +113,7 @@ func runSimulation(ctx context.Context, cfg simConfig, logger *slog.Logger) (mod
 	session := cfg.base + "/v1/sessions/" + url.PathEscape(cfg.session)
 	client := &http.Client{Timeout: 10 * time.Second}
 	pub := &publisher{client: client, endpoint: session + "/events", runID: cfg.runID, attempts: cfg.attempts}
-	if _, err := pub.publish(ctx, model.TypeRunStarted, map[string]string{"run_id": cfg.runID}); err != nil {
+	if err := startRun(ctx, pub, cfg, logger); err != nil {
 		return model.PublishResult{}, err
 	}
 
@@ -133,6 +139,15 @@ func runSimulation(ctx context.Context, cfg simConfig, logger *slog.Logger) (mod
 		return model.PublishResult{}, pub.abort(err)
 	}
 	return pub.publish(ctx, model.TypeRunFinished, map[string]string{"run_id": cfg.runID})
+}
+
+func startRun(ctx context.Context, pub *publisher, cfg simConfig, logger *slog.Logger) error {
+	logger.Info("starting run", "run_id", cfg.runID, "run_policy", cfg.policy)
+	res, err := pub.send(ctx, model.PublishRequest{Type: model.TypeRunStarted, RunPolicy: cfg.policy}, map[string]string{"run_id": cfg.runID})
+	if err == nil {
+		logger.Info("run started", "run_id", cfg.runID, "cursor", res.Cursor().String())
+	}
+	return err
 }
 
 func runFailure(ctx, runCtx context.Context, err error) error {

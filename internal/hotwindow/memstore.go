@@ -98,37 +98,37 @@ func (m *MemoryStorage) Stream(ctx context.Context, sessionID string) (model.Ses
 	return s.meta(sessionID), true, nil
 }
 
-func (m *MemoryStorage) Append(ctx context.Context, sessionID string, e model.Entry) (model.Event, model.SessionMeta, error) {
+func (m *MemoryStorage) Append(ctx context.Context, sessionID string, e model.Entry) ([]model.Event, model.SessionMeta, error) {
 	return m.write(ctx, sessionID, e, (*stream).append)
 }
 
-func (m *MemoryStorage) AppendCommand(ctx context.Context, sessionID string, e model.Entry) (model.Event, model.SessionMeta, error) {
+func (m *MemoryStorage) AppendCommand(ctx context.Context, sessionID string, e model.Entry) ([]model.Event, model.SessionMeta, error) {
 	return m.write(ctx, sessionID, e, (*stream).appendCommand)
 }
 
 func (m *MemoryStorage) RenewLease(ctx context.Context, sessionID, runID string, ttl time.Duration) (model.SessionMeta, error) {
-	_, meta, err := m.write(ctx, sessionID, model.Entry{RunID: runID}, func(s *stream, e model.Entry, now time.Time) (model.Event, error) {
-		return model.Event{}, s.renewLease(e.RunID, ttl, now)
+	_, meta, err := m.write(ctx, sessionID, model.Entry{RunID: runID}, func(s *stream, e model.Entry, now time.Time) ([]model.Event, error) {
+		return nil, s.renewLease(e.RunID, ttl, now)
 	})
 	return meta, err
 }
 
-func (m *MemoryStorage) write(ctx context.Context, sessionID string, e model.Entry, apply func(*stream, model.Entry, time.Time) (model.Event, error)) (model.Event, model.SessionMeta, error) {
+func (m *MemoryStorage) write(ctx context.Context, sessionID string, e model.Entry, apply func(*stream, model.Entry, time.Time) ([]model.Event, error)) ([]model.Event, model.SessionMeta, error) {
 	if err := checkArgs(ctx, sessionID); err != nil {
-		return model.Event{}, model.SessionMeta{}, err
+		return nil, model.SessionMeta{}, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	s, ok := m.streams[sessionID]
 	if !ok {
-		return model.Event{}, model.SessionMeta{}, ErrStreamNotFound
+		return nil, model.SessionMeta{}, ErrStreamNotFound
 	}
-	ev, err := apply(s, e, m.clock())
+	evs, err := apply(s, e, m.clock())
 	if err != nil {
-		return model.Event{}, model.SessionMeta{}, err
+		return nil, model.SessionMeta{}, err
 	}
-	return ev, s.meta(sessionID), nil
+	return evs, s.meta(sessionID), nil
 }
 
 func (m *MemoryStorage) ReadAfter(ctx context.Context, sessionID string, afterSeq uint64) ([]model.Event, model.SessionMeta, error) {

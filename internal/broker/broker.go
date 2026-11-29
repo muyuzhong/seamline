@@ -23,6 +23,7 @@ var (
 	ErrNoActiveRun            = hotwindow.ErrNoActiveRun
 	ErrRunMismatch            = hotwindow.ErrRunMismatch
 	ErrApprovalNotPending     = hotwindow.ErrApprovalNotPending
+	ErrRunNotInterruptible    = hotwindow.ErrRunNotInterruptible
 	ErrBrokerClosed           = errors.New("broker closed")
 )
 
@@ -136,7 +137,7 @@ func (b *Broker) acquireActor(ctx context.Context, sessionID string) (*sessionAc
 	if err != nil {
 		return nil, err
 	}
-	return b.registerActor(newSessionActor(meta, b.store, b.cfg.IdempotencyWindow))
+	return b.registerActor(newSessionActor(meta, b.store, b.cfg.IdempotencyWindow, b.doneCh))
 }
 
 func (b *Broker) pinnedActor(sessionID string) (*sessionActor, error) {

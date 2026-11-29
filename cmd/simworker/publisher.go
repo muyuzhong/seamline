@@ -63,10 +63,15 @@ func (p *publisher) send(ctx context.Context, req model.PublishRequest, payload 
 	}
 	p.n++
 	req.RunID, req.Payload, req.IdempotencyKey = p.runID, raw, fmt.Sprintf("%s:%d", p.runID, p.n)
+	client := p.client
+	if req.RunPolicy == model.RunPolicyEnqueue {
+		// No Timeout: an enqueued run_started is answered only once the active run has ended.
+		client = &http.Client{}
+	}
 
 	for attempt := 1; ; attempt++ {
 		var res model.PublishResult
-		err := postJSON(ctx, p.client, p.endpoint, req, &res)
+		err := postJSON(ctx, client, p.endpoint, req, &res)
 		if err == nil || attempt >= p.attempts || !retryable(ctx, err) {
 			return res, err
 		}

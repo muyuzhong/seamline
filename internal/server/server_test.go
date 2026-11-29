@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -446,6 +448,8 @@ func TestErrorStatusMappingAndRESTEndpoints(t *testing.T) {
 	}{
 		{"missing type", `{"payload":{}}`, http.StatusBadRequest, "invalid_request"},
 		{"malformed JSON", `{"type":"x","payload":{`, http.StatusBadRequest, "invalid_request"},
+		{"trailing garbage", `{"type":"x"} garbage`, http.StatusBadRequest, "invalid_request"},
+		{"unknown run_policy", `{"type":"run_started","run_id":"r","run_policy":"preempt"}`, http.StatusBadRequest, "invalid_request"},
 		{"payload over MaxEventBytes", `{"type":"x","payload":"` + strings.Repeat("x", 2000) + `"}`, http.StatusRequestEntityTooLarge, "event_too_large"},
 		{"body over the request limit", `{"type":"x","payload":"` + strings.Repeat("x", 40000) + `"}`, http.StatusRequestEntityTooLarge, "event_too_large"},
 	}
@@ -559,6 +563,143 @@ func TestApprovalAndHeartbeatEndpoints(t *testing.T) {
 	doGetJSON(t, base, http.StatusOK, &resolved)
 	if resolved.Meta.State != model.StateRunning || len(resolved.Meta.PendingInterruptIDs) != 0 {
 		t.Fatalf("the resolved gate must return the run to running: %+v", resolved.Meta)
+	}
+}
+
+type refusalSignal struct {
+	*hotwindow.MemoryStorage
+	refused chan string
+}
+
+func (s *refusalSignal) Append(ctx context.Context, id string, e model.Entry) ([]model.Event, model.SessionMeta, error) {
+	evs, meta, err := s.MemoryStorage.Append(ctx, id, e)
+	if errors.Is(err, hotwindow.ErrActiveRunExists) {
+		select {
+		case s.refused <- e.RunID:
+		default:
+		}
+	}
+	return evs, meta, err
+}
+
+func waitFor[T comparable](t *testing.T, ch <-chan T, want T) {
+	t.Helper()
+	timeout := time.After(2 * time.Second)
+	for {
+		select {
+		case got := <-ch:
+			if got == want {
+				return
+			}
+		case <-timeout:
+			t.Fatalf("timed out waiting for %v", want)
+		}
+	}
+}
+
+type postReply struct {
+	status int
+	body   string
+	err    error
+}
+
+func postAsync(url, body string) <-chan postReply {
+	ch := make(chan postReply, 1)
+	go func() {
+		resp, err := http.Post(url, "application/json", strings.NewReader(body))
+		if err != nil {
+			ch <- postReply{err: err}
+			return
+		}
+		defer func() {
+			_ = resp.Body.Close()
+		}()
+		raw, err := io.ReadAll(resp.Body)
+		ch <- postReply{status: resp.StatusCode, body: string(raw), err: err}
+	}()
+	return ch
+}
+
+func awaitReply(t *testing.T, ch <-chan postReply, status int, dst any) {
+	t.Helper()
+	select {
+	case r := <-ch:
+		if r.err != nil || r.status != status {
+			t.Fatalf("reply %d (want %d): %s err=%v", r.status, status, r.body, r.err)
+		}
+		if err := json.Unmarshal([]byte(r.body), dst); err != nil {
+			t.Fatalf("decode reply %q: %v", r.body, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("no reply within 2s")
+	}
+}
+
+func TestRunPoliciesOverHTTPAndEnqueuedClientDisconnect(t *testing.T) {
+	store := &refusalSignal{MemoryStorage: hotwindow.NewMemoryStorage(), refused: make(chan string, 16)}
+	brk := broker.New(store, broker.Config{})
+	closed := make(chan string, 16)
+	srv := httptest.NewUnstartedServer(server.NewHandler(brk, server.Config{}))
+	srv.Config.ConnState = func(c net.Conn, s http.ConnState) {
+		if s == http.StateClosed {
+			select {
+			case closed <- c.RemoteAddr().String():
+			default:
+			}
+		}
+	}
+	srv.Start()
+	t.Cleanup(func() {
+		_ = brk.Close()
+		srv.Close()
+	})
+	legacy, base := srv.URL+"/v1/sessions/legacy", srv.URL+"/v1/sessions/queue"
+
+	doPostRaw(t, legacy+"/events", `{"type":"run_started"}`, http.StatusOK)
+	if out := doPostRaw(t, legacy+"/events", `{"type":"run_started","run_id":"run_x","run_policy":"interrupt"}`, http.StatusConflict); out["code"] != "run_not_interruptible" {
+		t.Fatalf("interrupting an unfenced run: %v", out)
+	}
+	if out := doPostRaw(t, legacy+"/commands", `{"type":"cancel","run_policy":"reject"}`, http.StatusBadRequest); out["code"] != "invalid_request" {
+		t.Fatalf("a command with run_policy: %v", out)
+	}
+
+	doPostRaw(t, base+"/events", `{"type":"run_started","run_id":"run_a"}`, http.StatusOK)
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	body := `{"type":"run_started","run_id":"run_b","run_policy":"enqueue"}`
+	if _, err := fmt.Fprintf(conn, "POST /v1/sessions/queue/events HTTP/1.1\r\nHost: seamline\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(body), body); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	// The last chunk arrives on its own: a decoder that stops at the end of the JSON value never reads it, so the hang-up would go unnoticed.
+	time.Sleep(50 * time.Millisecond)
+	if _, err := io.WriteString(conn, "0\r\n\r\n"); err != nil {
+		t.Fatalf("write last chunk: %v", err)
+	}
+	waitFor(t, store.refused, "run_b")
+	_ = conn.Close()
+	waitFor(t, closed, conn.LocalAddr().String())
+
+	enqueueC := `{"type":"run_started","run_id":"run_c","run_policy":"enqueue","idempotency_key":"run_c:1"}`
+	stale := postAsync(base+"/events", enqueueC)
+	waitFor(t, store.refused, "run_c")
+	retry := postAsync(base+"/events", enqueueC)
+	var superseded map[string]string
+	awaitReply(t, stale, http.StatusConflict, &superseded)
+	if superseded["code"] != "active_run_exists" {
+		t.Fatalf("a superseded attempt still connected must get a 409 body: %v", superseded)
+	}
+	doPostRaw(t, base+"/events", `{"type":"run_finished","run_id":"run_a"}`, http.StatusOK)
+	var started model.PublishResult
+	awaitReply(t, retry, http.StatusOK, &started)
+	if started.Seq != 3 {
+		t.Fatalf("the retry must start in the inherited slot right after the run end: %+v", started)
+	}
+	var snap model.SessionSnapshot
+	doGetJSON(t, base, http.StatusOK, &snap)
+	if snap.Meta.ActiveRunID != "run_c" || snap.Meta.ActiveRunStartSeq != 3 {
+		t.Fatalf("the disconnected client's run must never start: %+v", snap.Meta)
 	}
 }
 

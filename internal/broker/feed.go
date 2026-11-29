@@ -7,7 +7,7 @@ import (
 	"github.com/muyuzhong/seamline/internal/model"
 )
 
-type commitFunc func(ctx context.Context, sessionID string, e model.Entry) (model.Event, model.SessionMeta, error)
+type commitFunc func(ctx context.Context, sessionID string, e model.Entry) ([]model.Event, model.SessionMeta, error)
 
 type readFunc func(ctx context.Context, sessionID string, afterSeq uint64) ([]model.Event, model.SessionMeta, error)
 
