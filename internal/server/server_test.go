@@ -506,6 +506,62 @@ func TestCommandEndpointsAndResumableCommandStream(t *testing.T) {
 	}
 }
 
+func TestApprovalAndHeartbeatEndpoints(t *testing.T) {
+	_, srv := newTestEnv(t, "epgate", broker.Config{LeaseTTL: 15 * time.Second}, server.Config{KeepaliveInterval: 5 * time.Second})
+	base := srv.URL + "/v1/sessions/gate"
+
+	calls := []struct {
+		path, body string
+		status     int
+		code       string
+	}{
+		{"/heartbeat", `{"run_id":"run_a"}`, http.StatusConflict, "no_active_run"},
+		{"/events", `{"type":"run_started","run_id":"run_a"}`, http.StatusOK, ""},
+		{"/events", `{"type":"approval_requested","run_id":"run_a"}`, http.StatusBadRequest, "invalid_request"},
+		{"/events", `{"type":"approval_requested","run_id":"run_a","interrupt_id":"call_1","payload":{"name":"search"}}`, http.StatusOK, ""},
+		{"/commands", `{"type":"approval_resolved","payload":{}}`, http.StatusBadRequest, "invalid_request"},
+		{"/heartbeat", `{"lease_ttl_ms":1000}`, http.StatusBadRequest, "invalid_request"},
+		{"/heartbeat", `{"run_id":"run_a","lease_ttl_ms":-1}`, http.StatusBadRequest, "invalid_request"},
+		{"/heartbeat", `{"run_id":"run_b"}`, http.StatusConflict, "run_mismatch"},
+	}
+	for _, tc := range calls {
+		if out := doPostRaw(t, base+tc.path, tc.body, tc.status); out["code"] != tc.code {
+			t.Fatalf("POST %s %s: code %q, want %q", tc.path, tc.body, out["code"], tc.code)
+		}
+	}
+	var lease model.Lease
+	doPostJSON(t, base+"/heartbeat", model.HeartbeatRequest{RunID: "run_a"}, http.StatusOK, &lease)
+	if lease.TTLMs != 15000 || time.Until(lease.ExpiresAt) <= 0 {
+		t.Fatalf("heartbeat must answer the lease with the server default TTL: %+v", lease)
+	}
+	sc := openSSEStream(t, base+"/stream?after_seq=epgate:1", nil)
+	if f, e := sc.nextEvent(t, 2*time.Second); f.ID != "epgate:2" || e.Type != model.TypeApprovalRequested || e.InterruptID != "call_1" {
+		t.Fatalf("the approval_requested frame must carry interrupt_id: %+v / %+v", f, e)
+	}
+	var snap model.SessionSnapshot
+	doGetJSON(t, base, http.StatusOK, &snap)
+	if m := snap.Meta; m.State != model.StateWaitingApproval || !slices.Equal(m.PendingInterruptIDs, []string{"call_1"}) || m.Lease == nil || m.Lease.TTLMs != 15000 {
+		t.Fatalf("session meta while waiting: %+v", m)
+	}
+
+	tabA := model.PublishRequest{Type: model.TypeApprovalResolved, RunID: "run_a", InterruptID: "call_1", Payload: json.RawMessage(`{"decision":"approve"}`), IdempotencyKey: "tab-a"}
+	tabB := tabA
+	tabB.Payload, tabB.IdempotencyKey = json.RawMessage(`{"decision":"deny"}`), "tab-b"
+	var first, retry model.PublishResult
+	var conflict map[string]string
+	doPostJSON(t, base+"/commands", tabA, http.StatusOK, &first)
+	doPostJSON(t, base+"/commands", tabB, http.StatusConflict, &conflict)
+	doPostJSON(t, base+"/commands", tabA, http.StatusOK, &retry)
+	if conflict["code"] != "approval_not_pending" || !retry.Deduplicated || retry.Seq != first.Seq {
+		t.Fatalf("a second tab must get 409 while a retry is deduplicated: conflict=%v first=%+v retry=%+v", conflict, first, retry)
+	}
+	var resolved model.SessionSnapshot
+	doGetJSON(t, base, http.StatusOK, &resolved)
+	if resolved.Meta.State != model.StateRunning || len(resolved.Meta.PendingInterruptIDs) != 0 {
+		t.Fatalf("the resolved gate must return the run to running: %+v", resolved.Meta)
+	}
+}
+
 type stallResponseWriter struct {
 	header      http.Header
 	status      int

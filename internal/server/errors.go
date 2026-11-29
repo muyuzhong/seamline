@@ -19,6 +19,7 @@ const (
 	codeActiveRunExists        = "active_run_exists"
 	codeNoActiveRun            = "no_active_run"
 	codeRunMismatch            = "run_mismatch"
+	codeApprovalNotPending     = "approval_not_pending"
 	codeBrokerClosed           = "broker_closed"
 	codeInternal               = "internal_error"
 )
@@ -45,6 +46,7 @@ var errorCodes = []struct {
 	{broker.ErrActiveRunExists, http.StatusConflict, codeActiveRunExists},
 	{broker.ErrNoActiveRun, http.StatusConflict, codeNoActiveRun},
 	{broker.ErrRunMismatch, http.StatusConflict, codeRunMismatch},
+	{broker.ErrApprovalNotPending, http.StatusConflict, codeApprovalNotPending},
 	{broker.ErrBrokerClosed, http.StatusServiceUnavailable, codeBrokerClosed},
 }
 

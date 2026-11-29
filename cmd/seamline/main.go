@@ -30,6 +30,7 @@ func main() {
 
 		maxEventBytes  = flag.Int("max-event-bytes", broker.DefaultMaxEventBytes, "maximum payload bytes of one published event")
 		runIdleTimeout = flag.Duration("run-idle-timeout", broker.DefaultActiveRunIdleTimeout, "end an active run with run_failed after this long without events")
+		leaseTTL       = flag.Duration("lease-ttl", broker.DefaultLeaseTTL, "default worker lease TTL of a heartbeat, capped at --run-idle-timeout")
 		historyTTL     = flag.Duration("history-ttl", hotwindow.DefaultHistoryTTL, "evict finished-run history older than this")
 		maxHistory     = flag.Int64("max-history-bytes", hotwindow.DefaultMaxHistoryBytes, "per-session byte limit of finished-run history")
 		maxActiveRun   = flag.Int64("max-active-run-bytes", hotwindow.DefaultMaxActiveRunBytes, "per-session byte limit of the active run")
@@ -52,6 +53,7 @@ func main() {
 		IdleSessionTTL:       *idleTTL,
 		MaxEventBytes:        *maxEventBytes,
 		ActiveRunIdleTimeout: *runIdleTimeout,
+		LeaseTTL:             *leaseTTL,
 	})
 
 	httpHandler := server.NewHandler(brk, server.Config{

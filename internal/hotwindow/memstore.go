@@ -106,6 +106,13 @@ func (m *MemoryStorage) AppendCommand(ctx context.Context, sessionID string, e m
 	return m.write(ctx, sessionID, e, (*stream).appendCommand)
 }
 
+func (m *MemoryStorage) RenewLease(ctx context.Context, sessionID, runID string, ttl time.Duration) (model.SessionMeta, error) {
+	_, meta, err := m.write(ctx, sessionID, model.Entry{RunID: runID}, func(s *stream, e model.Entry, now time.Time) (model.Event, error) {
+		return model.Event{}, s.renewLease(e.RunID, ttl, now)
+	})
+	return meta, err
+}
+
 func (m *MemoryStorage) write(ctx context.Context, sessionID string, e model.Entry, apply func(*stream, model.Entry, time.Time) (model.Event, error)) (model.Event, model.SessionMeta, error) {
 	if err := checkArgs(ctx, sessionID); err != nil {
 		return model.Event{}, model.SessionMeta{}, err

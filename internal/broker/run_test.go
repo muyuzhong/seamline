@@ -67,6 +67,50 @@ func TestRunStartedRetryIsDeduplicatedAndStaleRunIsFenced(t *testing.T) {
 	}
 }
 
+func TestLeaseReplacesIdleTimeout(t *testing.T) {
+	ctx := context.Background()
+	idle := 200 * time.Millisecond
+	b := New(hotwindow.NewMemoryStorage(), Config{ActiveRunIdleTimeout: idle, LeaseTTL: time.Hour, SweepInterval: 5 * time.Millisecond})
+	closeBroker(t, b)
+	const sid = "lease"
+
+	sub, err := b.Subscribe(ctx, sid, model.Cursor{})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Cancel()
+	for _, req := range []model.HeartbeatRequest{{}, {RunID: "run_a", LeaseTTLMs: -1}} {
+		if _, err := b.Heartbeat(ctx, sid, req); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("Heartbeat(%+v): want ErrInvalidInput, got %v", req, err)
+		}
+	}
+	start := ev(model.TypeRunStarted, "")
+	start.RunID = "run_a"
+	mustPublish(t, b, sid, start)
+	if lease, err := b.Heartbeat(ctx, sid, model.HeartbeatRequest{RunID: "run_a", LeaseTTLMs: 150}); err != nil || lease.TTLMs != 150 {
+		t.Fatalf("a requested TTL below the cap must be kept: %+v err=%v", lease, err)
+	}
+
+	for until := time.Now().Add(3 * idle); time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
+		lease, err := b.Heartbeat(ctx, sid, model.HeartbeatRequest{RunID: "run_a"})
+		if err != nil || lease.TTLMs != idle.Milliseconds() {
+			t.Fatalf("a heartbeating run must outlive the idle timeout with its TTL capped at it: %+v err=%v", lease, err)
+		}
+	}
+	if got := recvEvent(t, sub); got.Type != model.TypeRunStarted {
+		t.Fatalf("want run_started, got %+v", got)
+	}
+	if sealed := recvEvent(t, sub); sealed.Type != model.TypeRunFailed || sealed.RunID != "run_a" || string(sealed.Payload) != `{"reason":"worker_lost"}` {
+		t.Fatalf("a run whose heartbeats stop must be sealed with worker_lost, got %+v (%s)", sealed, sealed.Payload)
+	}
+	if meta := mustInspect(t, b, sid); meta.State != model.StateFailed || meta.Lease != nil {
+		t.Fatalf("the sealed run must be failed without a lease: %+v", meta)
+	}
+	if _, err := b.Heartbeat(ctx, sid, model.HeartbeatRequest{RunID: "run_a"}); !errors.Is(err, ErrNoActiveRun) {
+		t.Fatalf("the lost worker must be fenced, got %v", err)
+	}
+}
+
 func TestActorWithActiveRunIsNotEvicted(t *testing.T) {
 	b := New(hotwindow.NewMemoryStorage(), Config{IdleSessionTTL: 20 * time.Millisecond, SweepInterval: 5 * time.Millisecond})
 	closeBroker(t, b)

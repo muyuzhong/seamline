@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -37,6 +38,8 @@ type simConfig struct {
 	tools    int
 	delay    time.Duration
 	attempts int
+	approval bool
+	leaseTTL time.Duration
 }
 
 func main() {
@@ -49,8 +52,15 @@ func main() {
 		runID     = flag.String("run-id", "", "run ID used in payloads and idempotency keys (auto-generated if empty)")
 		tools     = flag.Int("tools", 0, "number of parallel tool calls whose JSON arguments stream interleaved with the text")
 		attempts  = flag.Int("attempts", 3, "attempts per publish; retries reuse the idempotency key")
+		approval  = flag.Bool("approval", false, "after streaming, wait for an approval_resolved command for every tool call (implies --tools 1)")
+		leaseTTL  = flag.Duration("lease-ttl", 0, "lease TTL requested by every heartbeat (0 uses the server default)")
 	)
 	flag.Parse()
+
+	toolCalls := max(*tools, 0)
+	if *approval {
+		toolCalls = max(toolCalls, 1)
+	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	cfg := simConfig{
@@ -59,9 +69,11 @@ func main() {
 		runID:    cmp.Or(strings.TrimSpace(*runID), newRunID()),
 		prompt:   *prompt,
 		text:     cmp.Or(*text, defaultSimText),
-		tools:    max(*tools, 0),
+		tools:    toolCalls,
 		delay:    *delay,
 		attempts: max(*attempts, 1),
+		approval: *approval,
+		leaseTTL: max(*leaseTTL, 0),
 	}
 	if cfg.session == "" {
 		logger.Error("session ID must not be empty")
@@ -93,24 +105,30 @@ func newRunID() string {
 
 func runSimulation(ctx context.Context, cfg simConfig, logger *slog.Logger) (model.PublishResult, error) {
 	session := cfg.base + "/v1/sessions/" + url.PathEscape(cfg.session)
-	pub := &publisher{client: &http.Client{Timeout: 10 * time.Second}, endpoint: session + "/events", runID: cfg.runID, attempts: cfg.attempts}
+	client := &http.Client{Timeout: 10 * time.Second}
+	pub := &publisher{client: client, endpoint: session + "/events", runID: cfg.runID, attempts: cfg.attempts}
 	if _, err := pub.publish(ctx, model.TypeRunStarted, map[string]string{"run_id": cfg.runID}); err != nil {
 		return model.PublishResult{}, err
 	}
 
 	runCtx, cancel := context.WithCancelCause(ctx)
 	watcher := newCommandWatcher(session+"/commands/stream", cfg.runID, cancel, logger)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		watcher.run(runCtx)
-	}()
-	err := streamRun(runCtx, pub, watcher.steers, cfg, logger)
+	beat := &heartbeater{client: client, endpoint: session + "/heartbeat", fence: cancel, logger: logger,
+		req: model.HeartbeatRequest{RunID: cfg.runID, LeaseTTLMs: cfg.leaseTTL.Milliseconds()}}
+	var wg sync.WaitGroup
+	for _, loop := range []func(context.Context){watcher.run, beat.run} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			loop(runCtx)
+		}()
+	}
+	err := streamRun(runCtx, pub, watcher, cfg, logger)
 	if err != nil {
 		err = runFailure(ctx, runCtx, err)
 	}
 	cancel(nil)
-	<-done
+	wg.Wait()
 	if err != nil {
 		return model.PublishResult{}, pub.abort(err)
 	}
@@ -119,16 +137,16 @@ func runSimulation(ctx context.Context, cfg simConfig, logger *slog.Logger) (mod
 
 func runFailure(ctx, runCtx context.Context, err error) error {
 	switch {
-	case errors.Is(context.Cause(runCtx), errCancelled):
-		return errCancelled
 	case ctx.Err() != nil:
 		return errInterrupted
+	case runCtx.Err() != nil:
+		return context.Cause(runCtx)
 	default:
 		return err
 	}
 }
 
-func streamRun(ctx context.Context, pub *publisher, steers *steerQueue, cfg simConfig, logger *slog.Logger) error {
+func streamRun(ctx context.Context, pub *publisher, cmds *commandWatcher, cfg simConfig, logger *slog.Logger) error {
 	if _, err := pub.publish(ctx, "user_message", map[string]string{"role": "user", "content": cfg.prompt}); err != nil {
 		return err
 	}
@@ -142,14 +160,20 @@ func streamRun(ctx context.Context, pub *publisher, steers *steerQueue, cfg simC
 		if i > 0 && !sleepWithContext(ctx, cfg.delay) {
 			return errInterrupted
 		}
-		if err := publishSteers(ctx, pub, steers.drain()); err != nil {
+		if err := publishSteers(ctx, pub, cmds.steers.drain()); err != nil {
 			return err
 		}
 		if err := publishRound(ctx, pub, i, chunks, toolArgs); err != nil {
 			return err
 		}
 	}
-	return publishSteers(ctx, pub, steers.drain())
+	if err := publishSteers(ctx, pub, cmds.steers.drain()); err != nil {
+		return err
+	}
+	if !cfg.approval {
+		return nil
+	}
+	return awaitApprovals(ctx, pub, cmds.approvals, toolArgs, logger)
 }
 
 func publishSteers(ctx context.Context, pub *publisher, texts []string) error {
@@ -171,12 +195,16 @@ func publishRound(ctx context.Context, pub *publisher, i int, chunks []string, t
 		if i >= len(parts) {
 			continue
 		}
-		payload := map[string]string{"call_id": fmt.Sprintf("call_%d", t+1), "name": "search", "args_delta": parts[i]}
+		payload := map[string]string{"call_id": callID(t), "name": "search", "args_delta": parts[i]}
 		if _, err := pub.publish(ctx, "tool_call_delta", payload); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func callID(t int) string {
+	return fmt.Sprintf("call_%d", t+1)
 }
 
 func buildToolArgs(n int) [][]string {

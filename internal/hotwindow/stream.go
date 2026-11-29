@@ -1,6 +1,7 @@
 package hotwindow
 
 import (
+	"slices"
 	"time"
 
 	"github.com/muyuzhong/seamline/internal/model"
@@ -9,7 +10,7 @@ import (
 const eventOverheadBytes = 64
 
 func eventSize(ev model.Event) int64 {
-	return int64(len(ev.Payload)+len(ev.Type)+len(ev.RunID)) + eventOverheadBytes
+	return int64(len(ev.Payload)+len(ev.Type)+len(ev.RunID)+len(ev.InterruptID)) + eventOverheadBytes
 }
 
 type finishedRun struct {
@@ -23,11 +24,14 @@ func (r finishedRun) contains(seq uint64) bool {
 }
 
 type runState struct {
-	state model.SessionState
-	id    string
-	start uint64
-	bytes int64
-	last  finishedRun
+	state      model.SessionState
+	id         string
+	start      uint64
+	bytes      int64
+	pending    []string
+	lease      time.Duration
+	leaseUntil time.Time
+	last       finishedRun
 }
 
 func (r runState) active() bool {
@@ -36,6 +40,10 @@ func (r runState) active() bool {
 
 func (r runState) pins(seq uint64) bool {
 	return r.active() && seq >= r.start
+}
+
+func (r runState) leased() bool {
+	return !r.leaseUntil.IsZero()
 }
 
 func (r runState) admit(e model.Entry) error {
@@ -49,6 +57,16 @@ func (r runState) admit(e model.Entry) error {
 	}
 }
 
+func (r runState) admitCommand(e model.Entry) error {
+	if err := r.target(e.RunID); err != nil {
+		return err
+	}
+	if e.Type == model.TypeApprovalResolved && !slices.Contains(r.pending, e.InterruptID) {
+		return ErrApprovalNotPending
+	}
+	return nil
+}
+
 func (r runState) target(runID string) error {
 	switch {
 	case !r.active():
@@ -60,17 +78,42 @@ func (r runState) target(runID string) error {
 	}
 }
 
-func (r runState) next(ev model.Event, now time.Time) runState {
+func (r runState) next(ev model.Event, fenced bool, now time.Time) runState {
 	terminal, isTerminal := model.TerminalState(ev.Type)
 	switch {
 	case !r.active() && ev.Type == model.TypeRunStarted:
 		return runState{state: model.StateRunning, id: ev.RunID, start: ev.Seq, bytes: eventSize(ev), last: r.last}
 	case r.active() && isTerminal:
 		return runState{state: terminal, last: finishedRun{start: r.start, end: ev.Seq, endedAt: now}}
-	case r.active():
-		r.bytes += eventSize(ev)
+	case !r.active():
+		return r
+	}
+	r.bytes += eventSize(ev)
+	if ev.Type == model.TypeApprovalRequested && !slices.Contains(r.pending, ev.InterruptID) {
+		r.pending = append(slices.Clip(r.pending), ev.InterruptID)
+	}
+	if fenced && r.leased() {
+		r.leaseUntil = now.Add(r.lease)
 	}
 	return r
+}
+
+func (r runState) status() model.SessionState {
+	if len(r.pending) > 0 {
+		return model.StateWaitingApproval
+	}
+	return r.state
+}
+
+func (r runState) leaseInfo() *model.Lease {
+	if !r.leased() {
+		return nil
+	}
+	return &model.Lease{TTLMs: r.lease.Milliseconds(), ExpiresAt: r.leaseUntil.UTC()}
+}
+
+func quotaExempt(commandType string) bool {
+	return commandType == model.TypeCancel || commandType == model.TypeApprovalResolved
 }
 
 type stream struct {
@@ -91,17 +134,19 @@ func newStream(epoch string, now time.Time, limits Retention) *stream {
 
 func (s *stream) meta(sessionID string) model.SessionMeta {
 	return model.SessionMeta{
-		SessionID:          sessionID,
-		Epoch:              s.epoch,
-		State:              s.run.state,
-		EarliestSeq:        s.events.earliest(),
-		LatestSeq:          s.events.top,
-		ActiveRunStartSeq:  s.run.start,
-		ActiveRunID:        s.run.id,
-		CommandEarliestSeq: s.commands.earliest(),
-		CommandLatestSeq:   s.commands.top,
-		CreatedAt:          s.createdAt,
-		UpdatedAt:          s.updatedAt,
+		SessionID:           sessionID,
+		Epoch:               s.epoch,
+		State:               s.run.status(),
+		EarliestSeq:         s.events.earliest(),
+		LatestSeq:           s.events.top,
+		ActiveRunStartSeq:   s.run.start,
+		ActiveRunID:         s.run.id,
+		PendingInterruptIDs: slices.Clone(s.run.pending),
+		Lease:               s.run.leaseInfo(),
+		CommandEarliestSeq:  s.commands.earliest(),
+		CommandLatestSeq:    s.commands.top,
+		CreatedAt:           s.createdAt,
+		UpdatedAt:           s.updatedAt,
 	}
 }
 
@@ -117,11 +162,12 @@ func (s *stream) append(e model.Entry, now time.Time) (model.Event, error) {
 	if err := s.run.admit(e); err != nil {
 		return model.Event{}, err
 	}
+	fenced := e.RunID != ""
 	if s.run.active() {
 		e.RunID = s.run.id
 	}
 	ev := s.events.next(s.epoch, e, now)
-	next := s.run.next(ev, now)
+	next := s.run.next(ev, fenced, now)
 	if next.active() && next.bytes+s.commands.bytes > s.limits.MaxActiveRunBytes {
 		return model.Event{}, ErrActiveRunQuotaExceeded
 	}
@@ -136,17 +182,29 @@ func (s *stream) append(e model.Entry, now time.Time) (model.Event, error) {
 }
 
 func (s *stream) appendCommand(e model.Entry, now time.Time) (model.Event, error) {
-	if err := s.run.target(e.RunID); err != nil {
+	if err := s.run.admitCommand(e); err != nil {
 		return model.Event{}, err
 	}
 	e.RunID = s.run.id
 	ev := s.commands.next(s.epoch, e, now)
-	if ev.Type != model.TypeCancel && s.run.bytes+s.commands.bytes+eventSize(ev) > s.limits.MaxActiveRunBytes {
+	if !quotaExempt(ev.Type) && s.run.bytes+s.commands.bytes+eventSize(ev) > s.limits.MaxActiveRunBytes {
 		return model.Event{}, ErrActiveRunQuotaExceeded
 	}
 	ev = s.commands.push(ev)
+	if ev.Type == model.TypeApprovalResolved {
+		s.run.pending = slices.DeleteFunc(s.run.pending, func(id string) bool { return id == ev.InterruptID })
+	}
 	s.touch(now)
 	return ev, nil
+}
+
+func (s *stream) renewLease(runID string, ttl time.Duration, now time.Time) error {
+	if err := s.run.target(runID); err != nil {
+		return err
+	}
+	s.run.lease, s.run.leaseUntil = ttl, now.Add(ttl)
+	s.touch(now)
+	return nil
 }
 
 func (s *stream) evict(now time.Time) {
