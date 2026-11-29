@@ -2,7 +2,6 @@ package broker
 
 import (
 	"context"
-	"sync"
 	"testing"
 	"time"
 
@@ -13,9 +12,10 @@ import (
 func TestSessionEpochSurvivesHistoryTTLButRotatesAfterMetaTTL(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Now()
+	clock := newTestClock(t0)
 	store := hotwindow.NewMemoryStorage(
 		hotwindow.WithEpochSource(fixedEpochs("ep-1", "ep-2")),
-		hotwindow.WithClock(func() time.Time { return t0 }),
+		hotwindow.WithClock(clock.Now),
 		hotwindow.WithRetention(hotwindow.Retention{HistoryTTL: time.Minute, MetaTTL: time.Hour}),
 	)
 	b := New(store, Config{IdleSessionTTL: 20 * time.Millisecond, SweepInterval: 5 * time.Millisecond})
@@ -27,11 +27,11 @@ func TestSessionEpochSurvivesHistoryTTLButRotatesAfterMetaTTL(t *testing.T) {
 		t.Fatalf("unexpected publish result: %+v", res)
 	}
 
-	// HistoryTTL elapses: events are gone but the stream identity and seq counter remain.
-	if err := store.Sweep(ctx, t0.Add(2*time.Minute)); err != nil {
+	clock.Set(t0.Add(2 * time.Minute))
+	if err := store.Sweep(ctx); err != nil {
 		t.Fatalf("Sweep: %v", err)
 	}
-	sub, err := b.Subscribe(ctx, sid, 1, "ep-1")
+	sub, err := b.Subscribe(ctx, sid, model.Cursor{Epoch: "ep-1", Seq: 1})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -49,14 +49,14 @@ func TestSessionEpochSurvivesHistoryTTLButRotatesAfterMetaTTL(t *testing.T) {
 
 	waitFor(t, "idle actor eviction", func() bool { return b.activeActorCount() == 0 })
 
-	// MetaTTL elapses with no live actor: the stream is dropped and recreated with a new epoch.
-	if err := store.Sweep(ctx, t0.Add(2*time.Hour)); err != nil {
+	clock.Set(t0.Add(2 * time.Hour))
+	if err := store.Sweep(ctx); err != nil {
 		t.Fatalf("Sweep: %v", err)
 	}
 	if res := mustPublish(t, b, sid, ev("msg", textPayload("new life"))); res.Epoch != "ep-2" || res.Seq != 1 {
 		t.Fatalf("recreated session must start a new epoch at seq 1: %+v", res)
 	}
-	sub2, err := b.Subscribe(ctx, sid, 3, "ep-1")
+	sub2, err := b.Subscribe(ctx, sid, model.Cursor{Epoch: "ep-1", Seq: 3})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -73,28 +73,24 @@ func TestSessionEpochSurvivesHistoryTTLButRotatesAfterMetaTTL(t *testing.T) {
 func TestSubscribedSessionStreamDoesNotExpire(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Now()
-	var clockMu sync.Mutex
-	clock := t0
+	clock := newTestClock(t0)
 	store := hotwindow.NewMemoryStorage(
 		hotwindow.WithEpochSource(fixedEpochs("ep-live", "ep-new")),
-		hotwindow.WithClock(func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return clock }),
+		hotwindow.WithClock(clock.Now),
 		hotwindow.WithRetention(hotwindow.Retention{MetaTTL: time.Hour}),
 	)
 	b := New(store, Config{SweepInterval: 5 * time.Millisecond})
 	closeBroker(t, b)
 
-	sub, err := b.Subscribe(ctx, "listening", 0, "")
+	sub, err := b.Subscribe(ctx, "listening", model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	defer sub.Cancel()
 
-	// Two silent hours pass while the subscriber stays attached; the sweeper keeps refreshing the stream.
-	clockMu.Lock()
-	clock = t0.Add(2 * time.Hour)
-	clockMu.Unlock()
+	clock.Set(t0.Add(2 * time.Hour))
 	time.Sleep(50 * time.Millisecond)
-	if err := store.Sweep(ctx, t0.Add(2*time.Hour+30*time.Minute)); err != nil {
+	if err := store.Sweep(ctx); err != nil {
 		t.Fatalf("Sweep: %v", err)
 	}
 	info, ok, err := store.Stream(ctx, "listening")

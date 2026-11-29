@@ -2,68 +2,49 @@ package broker
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/muyuzhong/seamline/internal/hotwindow"
 	"github.com/muyuzhong/seamline/internal/model"
 )
 
-type subState struct {
-	liveCh   chan model.Delivery
-	stopCh   chan struct{} // closed when the subscription ends for any reason but ctx
-	stopOnce sync.Once
-	errMu    sync.Mutex
-	err      error
-}
-
-func (s *subState) cancel() {
-	s.stopOnce.Do(func() {
-		close(s.stopCh)
-	})
-}
-
-func (s *subState) setErr(err error) {
-	if err == nil {
-		return
-	}
-	s.errMu.Lock()
-	if s.err == nil {
-		s.err = err
-	}
-	s.errMu.Unlock()
-}
-
-func (s *subState) getErr() error {
-	s.errMu.Lock()
-	defer s.errMu.Unlock()
-	return s.err
-}
-
-// sessionActor serializes publishes and subscription registration of one session. Its fields
-// mirror the storage stream and only change after a successful Append.
 type sessionActor struct {
-	mu                sync.Mutex
-	sessionID         string
-	epoch             string
-	latestSeq         uint64
-	activeRunStartSeq uint64
-	runActiveAt       time.Time            // last publish into the active run (ActiveRunIdleTimeout)
-	idempotent        map[string]idemEntry // committed idempotency keys; created on first use
-	idemPruneAt       time.Time            // when expired keys are swept next
-	subscribers       map[*subState]struct{}
-	lastActiveNano    atomic.Int64
-	pins              atomic.Int32
+	mu             sync.Mutex
+	sessionID      string
+	store          hotwindow.Storage
+	epoch          string
+	latestSeq      uint64
+	runStart       uint64
+	runActiveAt    time.Time
+	idem           idemIndex
+	subscribers    map[*subscriber]struct{}
+	lastActiveNano atomic.Int64
+	pins           atomic.Int32
 }
 
-// idemEntry is the seq an idempotency_key committed, remembered until expiresAt.
-type idemEntry struct {
-	seq       uint64
-	expiresAt time.Time
+func newSessionActor(meta model.SessionMeta, store hotwindow.Storage, idemWindow time.Duration) *sessionActor {
+	return &sessionActor{
+		sessionID:   meta.SessionID,
+		store:       store,
+		epoch:       meta.Epoch,
+		latestSeq:   meta.LatestSeq,
+		runStart:    meta.ActiveRunStartSeq,
+		runActiveAt: meta.UpdatedAt,
+		idem:        idemIndex{window: idemWindow},
+		subscribers: make(map[*subscriber]struct{}),
+	}
 }
 
 func (a *sessionActor) touch() {
 	a.lastActiveNano.Store(time.Now().UnixNano())
+}
+
+func (a *sessionActor) pin() {
+	a.pins.Add(1)
+	a.touch()
 }
 
 func (a *sessionActor) unpin() {
@@ -75,82 +56,72 @@ func eventDelivery(ev model.Event) model.Delivery {
 	return model.Delivery{Kind: model.DeliveryEvent, Event: ev}
 }
 
+func (a *sessionActor) appendLocked(ctx context.Context, eventType string, payload json.RawMessage) (model.Event, error) {
+	ev, meta, err := a.store.Append(ctx, a.sessionID, eventType, payload)
+	if err != nil {
+		return model.Event{}, err
+	}
+	a.latestSeq, a.runStart = ev.Seq, meta.ActiveRunStartSeq
+	if a.runStart != 0 {
+		a.runActiveAt = ev.CreatedAt
+	}
+	a.fanOutLocked(eventDelivery(ev))
+	return ev, nil
+}
+
 func (a *sessionActor) fanOutLocked(d model.Delivery) {
 	for sub := range a.subscribers {
 		select {
-		case sub.liveCh <- d:
+		case sub.live <- d:
 		default:
-			delete(a.subscribers, sub)
-			sub.setErr(ErrSlowSubscriber)
-			close(sub.liveCh)
-			sub.cancel()
+			a.dropLocked(sub, ErrSlowSubscriber)
 		}
 	}
 }
 
-func (a *sessionActor) closeSubscribersWithErr(err error) {
+func (a *sessionActor) attachLocked(sub *subscriber) subSnapshot {
+	a.subscribers[sub] = struct{}{}
+	a.touch()
+	return subSnapshot{head: model.Cursor{Epoch: a.epoch, Seq: a.latestSeq}, runStart: a.runStart}
+}
+
+func (a *sessionActor) dropLocked(sub *subscriber, err error) {
+	delete(a.subscribers, sub)
+	// Fail before closing so the pump, woken by the close, reports the cause.
+	sub.fail(err)
+	close(sub.live)
+	sub.cancel()
+}
+
+func (a *sessionActor) detach(sub *subscriber) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, ok := a.subscribers[sub]; ok {
+		a.dropLocked(sub, nil)
+	}
+	a.touch()
+}
+
+func (a *sessionActor) closeSubscribers(err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for sub := range a.subscribers {
-		delete(a.subscribers, sub)
-		sub.setErr(err)
-		close(sub.liveCh)
-		sub.cancel()
+		a.dropLocked(sub, err)
 	}
 }
 
-func (b *Broker) getPinnedActor(sessionID string) (*sessionActor, error) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if b.closed {
-		return nil, ErrBrokerClosed
-	}
-	actor, ok := b.actors[sessionID]
-	if !ok {
-		return nil, nil
-	}
-	actor.pins.Add(1)
-	actor.touch()
-	return actor, nil
+func (a *sessionActor) subscriberCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.subscribers)
 }
 
-func (b *Broker) registerOrPinActor(sessionID string, candidate *sessionActor) (*sessionActor, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.closed {
-		return nil, ErrBrokerClosed
+func (a *sessionActor) evictable(now time.Time, idleTTL time.Duration) bool {
+	// TryLock: this runs under b.mu, which must never wait on actor.mu.
+	if a.pins.Load() > 0 || !a.mu.TryLock() {
+		return false
 	}
-	if existing, ok := b.actors[sessionID]; ok {
-		existing.pins.Add(1)
-		existing.touch()
-		return existing, nil
-	}
-	b.actors[sessionID] = candidate
-	return candidate, nil
-}
-
-// acquireActor finds or hydrates a sessionActor and increments its atomic pin count so the
-// background sweeper cannot evict it while an operation runs.
-func (b *Broker) acquireActor(ctx context.Context, sessionID string) (*sessionActor, error) {
-	actor, err := b.getPinnedActor(sessionID)
-	if err != nil || actor != nil {
-		return actor, err
-	}
-
-	// Storage I/O happens outside b.mu so it never blocks other sessions.
-	info, err := b.store.EnsureStream(ctx, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	candidate := &sessionActor{
-		sessionID:         sessionID,
-		epoch:             info.Epoch,
-		latestSeq:         info.LatestSeq,
-		activeRunStartSeq: info.ActiveRunStartSeq,
-		runActiveAt:       time.Now(),
-		subscribers:       make(map[*subState]struct{}),
-	}
-	candidate.pins.Store(1)
-	candidate.touch()
-	return b.registerOrPinActor(sessionID, candidate)
+	defer a.mu.Unlock()
+	idle := now.Sub(time.Unix(0, a.lastActiveNano.Load())) > idleTTL
+	return idle && a.pins.Load() == 0 && len(a.subscribers) == 0 && a.runStart == 0
 }

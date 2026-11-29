@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -47,7 +48,7 @@ func openSSEStream(t *testing.T, url string, headers map[string]string) *sseClie
 		req.Header.Set(k, v)
 	}
 
-	resp, err := http.DefaultClient.Do(req) //nolint:bodyclose // closed asynchronously when SSE stream reader exits
+	resp, err := http.DefaultClient.Do(req) //nolint:bodyclose
 	if err != nil {
 		cancel()
 		t.Fatalf("GET %s: %v", url, err)
@@ -168,7 +169,6 @@ func (c *sseClient) nextEvent(t *testing.T, timeout time.Duration) (sseFrame, mo
 		}
 		f := c.nextFrame(t, rem)
 		if f.Event == "" && f.Data == "" {
-			// Comment frame (: connected or : keepalive)
 			continue
 		}
 		if f.Event != "" {
@@ -182,7 +182,6 @@ func (c *sseClient) nextEvent(t *testing.T, timeout time.Duration) (sseFrame, mo
 	}
 }
 
-// newTestEnv starts a server whose session streams all get the given epoch.
 func newTestEnv(t *testing.T, epoch string, bCfg broker.Config, sCfg server.Config, opts ...hotwindow.Option) (*broker.Broker, *httptest.Server) {
 	t.Helper()
 	store := hotwindow.NewMemoryStorage(append([]hotwindow.Option{hotwindow.WithEpochSource(func() string { return epoch })}, opts...)...)
@@ -349,7 +348,6 @@ func TestMidStreamDisconnectAndReconnectWithLastEventID(t *testing.T) {
 	}
 	c1.Close()
 
-	// While the client is away, more events are published.
 	for i := 15; i < 38; i++ {
 		doPostJSON(t, base+"/events", textEv(chunks[i]), http.StatusOK, nil)
 	}
@@ -359,7 +357,6 @@ func TestMidStreamDisconnectAndReconnectWithLastEventID(t *testing.T) {
 	}
 	doPostJSON(t, base+"/events", ev(model.TypeRunFinished, nil), http.StatusOK, nil)
 
-	// The reconnect resumes exactly at the next seq and sees every later event once.
 	for seq := uint64(18); seq <= 63; seq++ {
 		f, e := c2.nextEvent(t, 2*time.Second)
 		if e.Seq != seq || f.ID != fmt.Sprintf("ep1234:%d", seq) {
@@ -376,7 +373,6 @@ func TestMidStreamDisconnectAndReconnectWithLastEventID(t *testing.T) {
 		t.Fatalf("reconstructed text mismatch:\n got %q\nwant %q", text.String(), strings.Join(chunks, ""))
 	}
 
-	// The query-parameter cursor resumes the same way as Last-Event-ID.
 	q := openSSEStream(t, base+"/stream?after_seq=ep1234:60", nil)
 	if _, e := q.nextEvent(t, 2*time.Second); e.Seq != 61 {
 		t.Fatalf("?after_seq=ep1234:60 must resume at 61, got %d", e.Seq)
@@ -414,7 +410,7 @@ func TestActiveRunQuotaAnswers413(t *testing.T) {
 	if out := doPostRaw(t, events, big, http.StatusRequestEntityTooLarge); out["code"] != "active_run_quota_exceeded" {
 		t.Fatalf("active run quota: %v", out)
 	}
-	// The run can still be ended.
+
 	doPostJSON(t, events, ev(model.TypeRunFinished, nil), http.StatusOK, nil)
 }
 
@@ -507,7 +503,6 @@ func TestSlowSubscriberEmitsSSEErrorFrame(t *testing.T) {
 	}()
 	<-rw.connectedCh
 
-	// While Flush is stalled, overflow liveCh (buffer 2) and the pump with events.
 	for i := 1; i <= 12; i++ {
 		if _, err := brk.Publish(context.Background(), "slow-sess", textEv(fmt.Sprintf("chunk-%d ", i))); err != nil {
 			t.Fatalf("Publish %d: %v", i, err)
@@ -548,4 +543,67 @@ func TestCursorResetFrameOnEpochMismatch(t *testing.T) {
 	if f, e := sc.nextEvent(t, 2*time.Second); f.ID != "newepoch:1" || e.Seq != 1 {
 		t.Fatalf("expected event newepoch:1 after the reset, got %+v / %+v", f, e)
 	}
+}
+
+type gappyStore struct {
+	*hotwindow.MemoryStorage
+	dropSeq uint64
+}
+
+func (g *gappyStore) ReadAfter(ctx context.Context, id string, after uint64) ([]model.Event, model.SessionMeta, error) {
+	events, meta, err := g.MemoryStorage.ReadAfter(ctx, id, after)
+	return slices.DeleteFunc(events, func(e model.Event) bool { return e.Seq == g.dropSeq }), meta, err
+}
+
+func readStreamUntilClosed(t *testing.T, url string, afterConnect func()) string {
+	t.Helper()
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+	br := bufio.NewReader(resp.Body)
+	if line, err := br.ReadString('\n'); err != nil || !strings.HasPrefix(line, ": connected epoch=") {
+		t.Fatalf("expected connected comment, got %q (%v)", line, err)
+	}
+	afterConnect()
+	rest, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatalf("stream must end on its own: %v", err)
+	}
+	return string(rest)
+}
+
+func TestTerminalStreamFrames(t *testing.T) {
+	t.Run("insufficient_state", func(t *testing.T) {
+		brk := broker.New(&gappyStore{MemoryStorage: hotwindow.NewMemoryStorage(), dropSeq: 2}, broker.Config{})
+		srv := httptest.NewServer(server.NewHandler(brk, server.Config{}))
+		t.Cleanup(func() {
+			_ = brk.Close()
+			srv.Close()
+		})
+		base := srv.URL + "/v1/sessions/gap"
+		for i := 1; i <= 3; i++ {
+			doPostJSON(t, base+"/events", textEv(fmt.Sprint(i)), http.StatusOK, nil)
+		}
+
+		wire := readStreamUntilClosed(t, base+"/stream", func() {})
+		if !strings.HasSuffix(wire, "event: stream_error\ndata: {\"error\":\"insufficient_state\"}\n\n") {
+			t.Fatalf("a replay gap must end the stream with insufficient_state:\n%s", wire)
+		}
+		if strings.Contains(wire, `"seq":3`) {
+			t.Fatalf("events after the gap must not be sent:\n%s", wire)
+		}
+	})
+
+	t.Run("broker closed", func(t *testing.T) {
+		brk, srv := newTestEnv(t, "closing", broker.Config{}, server.Config{KeepaliveInterval: 5 * time.Second})
+		wire := readStreamUntilClosed(t, srv.URL+"/v1/sessions/closing/stream", func() { _ = brk.Close() })
+		if strings.Contains(wire, "stream_error") {
+			t.Fatalf("a broker shutdown must end the stream without stream_error:\n%s", wire)
+		}
+	})
 }

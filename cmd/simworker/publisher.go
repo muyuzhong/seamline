@@ -14,7 +14,6 @@ import (
 	"github.com/muyuzhong/seamline/internal/model"
 )
 
-// statusError is a non-2xx response from Seamline.
 type statusError struct {
 	code int
 	body string
@@ -24,9 +23,6 @@ func (e *statusError) Error() string {
 	return fmt.Sprintf("status %d: %s", e.code, e.body)
 }
 
-// retryable reports whether a publish may be retried: nothing is once the caller's context is
-// done; otherwise transport errors (including http.Client.Timeout, which also matches
-// context.DeadlineExceeded) and 5xx responses are, 4xx responses (invalid event, quota) are not.
 func retryable(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false
@@ -38,8 +34,6 @@ func retryable(ctx context.Context, err error) bool {
 	return true
 }
 
-// publisher posts the events of one run. Every event gets the idempotency key <run_id>:<n>, so a
-// retry after a timeout can never create a duplicate event.
 type publisher struct {
 	client   *http.Client
 	endpoint string
@@ -67,7 +61,6 @@ func (p *publisher) publish(ctx context.Context, eventType string, payload any) 
 	}
 }
 
-// abort ends the run after a failure so subscribers see a terminal event right away.
 func (p *publisher) abort(cause error) error {
 	eventType, reason := model.TypeRunFailed, cause.Error()
 	if errors.Is(cause, errInterrupted) {

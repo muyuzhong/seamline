@@ -25,7 +25,27 @@ func fixedEpochs(epochs ...string) func() string {
 	}
 }
 
-// writer appends events of a given payload size to one stream.
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newTestClock(t time.Time) *testClock {
+	return &testClock{now: t}
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = t
+}
+
 type writer struct {
 	t  *testing.T
 	s  *MemoryStorage
@@ -40,15 +60,15 @@ func newWriter(t *testing.T, s *MemoryStorage, id string) *writer {
 	return &writer{t: t, s: s, id: id}
 }
 
-func (w *writer) append(eventType string, payloadLen int, at time.Time) (model.SessionMeta, error) {
+func (w *writer) append(eventType string, payloadLen int) (model.SessionMeta, error) {
 	payload := json.RawMessage(`"` + strings.Repeat("x", max(payloadLen-2, 0)) + `"`)
-	_, info, err := w.s.Append(context.Background(), w.id, eventType, payload, at)
+	_, info, err := w.s.Append(context.Background(), w.id, eventType, payload)
 	return info, err
 }
 
-func (w *writer) must(eventType string, payloadLen int, at time.Time) model.SessionMeta {
+func (w *writer) must(eventType string, payloadLen int) model.SessionMeta {
 	w.t.Helper()
-	info, err := w.append(eventType, payloadLen, at)
+	info, err := w.append(eventType, payloadLen)
 	if err != nil {
 		w.t.Fatalf("append %s: %v", eventType, err)
 	}
@@ -68,20 +88,26 @@ func (w *writer) window() (string, model.SessionMeta) {
 	return strings.Join(seqs, ","), info
 }
 
-// size of an event appended by writer with the given payload length and type.
 func size(eventType string, payloadLen int) int64 {
 	return int64(payloadLen+len(eventType)) + eventOverheadBytes
 }
 
+func sweep(t *testing.T, s *MemoryStorage) {
+	t.Helper()
+	if err := s.Sweep(context.Background()); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+}
+
 func TestAppendContractAndReadAfter(t *testing.T) {
 	ctx := context.Background()
-	s := NewMemoryStorage(WithEpochSource(fixedEpochs("ep-1")))
 	now := time.Now().UTC()
+	s := NewMemoryStorage(WithEpochSource(fixedEpochs("ep-1")), WithClock(func() time.Time { return now }))
 
-	if _, _, err := s.Append(ctx, "a", "msg", nil, now); !errors.Is(err, ErrStreamNotFound) {
+	if _, _, err := s.Append(ctx, "a", "msg", nil); !errors.Is(err, ErrStreamNotFound) {
 		t.Fatalf("append before EnsureStream: want ErrStreamNotFound, got %v", err)
 	}
-	if _, _, err := s.Append(ctx, "", "msg", nil, now); !errors.Is(err, ErrInvalidSessionID) {
+	if _, _, err := s.Append(ctx, "", "msg", nil); !errors.Is(err, ErrInvalidSessionID) {
 		t.Fatalf("empty session: want ErrInvalidSessionID, got %v", err)
 	}
 	info, err := s.EnsureStream(ctx, "a")
@@ -89,7 +115,7 @@ func TestAppendContractAndReadAfter(t *testing.T) {
 		t.Fatalf("new stream: %+v err=%v", info, err)
 	}
 	for want := uint64(1); want <= 5; want++ {
-		ev, info, err := s.Append(ctx, "a", "msg", json.RawMessage(`{"n":1}`), now)
+		ev, info, err := s.Append(ctx, "a", "msg", json.RawMessage(`{"n":1}`))
 		if err != nil || ev.Seq != want || ev.Epoch != "ep-1" || ev.Type != "msg" || !ev.CreatedAt.Equal(now) || info.LatestSeq != want {
 			t.Fatalf("append %d: event=%+v info=%+v err=%v", want, ev, info, err)
 		}
@@ -111,48 +137,46 @@ func TestAppendContractAndReadAfter(t *testing.T) {
 }
 
 func TestRunStateMachine(t *testing.T) {
-	now := time.Now().UTC()
 	w := newWriter(t, NewMemoryStorage(), "runs")
 	steps := []struct {
 		eventType string
 		pin       uint64
 		state     model.SessionState
 	}{
-		{"msg", 0, model.StateIdle},                           // 1: events outside a run change nothing
-		{model.TypeRunFinished, 0, model.StateIdle},           // 2: a terminal event outside a run too
-		{model.TypeRunStarted, 3, model.StateRunning},         // 3: only run_started opens a run
-		{model.TypeRunStarted, 3, model.StateRunning},         // 4: a second run_started keeps the start
-		{"assistant_delta", 3, model.StateRunning},            // 5
-		{model.TypeRunFailed, 0, model.StateFailed},           // 6: a terminal event ends the run
-		{"msg", 0, model.StateFailed},                         // 7: the last run's state stays
-		{model.TypeRunStarted, 8, model.StateRunning},         // 8
-		{model.TypeRunInterrupted, 0, model.StateInterrupted}, // 9
+		{"msg", 0, model.StateIdle},
+		{model.TypeRunFinished, 0, model.StateIdle},
+		{model.TypeRunStarted, 3, model.StateRunning},
+		{model.TypeRunStarted, 3, model.StateRunning},
+		{"assistant_delta", 3, model.StateRunning},
+		{model.TypeRunFailed, 0, model.StateFailed},
+		{"msg", 0, model.StateFailed},
+		{model.TypeRunStarted, 8, model.StateRunning},
+		{model.TypeRunInterrupted, 0, model.StateInterrupted},
 	}
 	for i, st := range steps {
-		if info := w.must(st.eventType, 2, now); info.ActiveRunStartSeq != st.pin || info.State != st.state {
+		if info := w.must(st.eventType, 2); info.ActiveRunStartSeq != st.pin || info.State != st.state {
 			t.Fatalf("step %d (%s): pin=%d state=%s, want pin=%d state=%s", i+1, st.eventType, info.ActiveRunStartSeq, info.State, st.pin, st.state)
 		}
 	}
 }
 
 func TestActiveRunIsNeverEvicted(t *testing.T) {
-	now := time.Now().UTC()
-	s := NewMemoryStorage(WithRetention(Retention{MaxHistoryBytes: 3 * size("msg", 100), HistoryTTL: time.Minute}))
+	now := time.Now()
+	clock := newTestClock(now)
+	s := NewMemoryStorage(WithClock(clock.Now), WithRetention(Retention{MaxHistoryBytes: 3 * size("msg", 100), HistoryTTL: time.Minute}))
 	w := newWriter(t, s, "pin")
 
-	w.must("msg", 100, now)                // 1: history
-	w.must(model.TypeRunStarted, 100, now) // 2: run starts
+	w.must("msg", 100)
+	w.must(model.TypeRunStarted, 100)
 	for i := 0; i < 10; i++ {
-		w.must("assistant_delta", 100, now) // 3..12: far beyond MaxHistoryBytes
+		w.must("assistant_delta", 100)
 	}
 	if got, info := w.window(); !strings.HasPrefix(got, "1,2,") || info.ActiveRunStartSeq != 2 || info.State != model.StateRunning {
 		t.Fatalf("active run must not push anything out: window=%s info=%+v", got, info)
 	}
 
-	// Even after HistoryTTL the active run stays, while expired history before it goes.
-	if err := s.Sweep(context.Background(), now.Add(time.Hour)); err != nil {
-		t.Fatalf("Sweep: %v", err)
-	}
+	clock.Set(now.Add(time.Hour))
+	sweep(t, s)
 	got, info := w.window()
 	if !strings.HasPrefix(got, "2,3,") || info.EarliestSeq != 2 {
 		t.Fatalf("expired history must go but the active run must stay: window=%s info=%+v", got, info)
@@ -162,92 +186,89 @@ func TestActiveRunIsNeverEvicted(t *testing.T) {
 func TestLatestFinishedRunIsProtected(t *testing.T) {
 	t0 := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
 	ttl := 15 * time.Minute
-	s := NewMemoryStorage(WithRetention(Retention{MaxHistoryBytes: 2 * size("d", 100), HistoryTTL: ttl}))
+	clock := newTestClock(t0)
+	s := NewMemoryStorage(WithClock(clock.Now), WithRetention(Retention{MaxHistoryBytes: 2 * size("d", 100), HistoryTTL: ttl}))
 	w := newWriter(t, s, "last")
 
-	// Run A spans 20 minutes and is larger than MaxHistoryBytes.
-	w.must(model.TypeRunStarted, 10, t0)
+	w.must(model.TypeRunStarted, 10)
 	for i := 0; i < 5; i++ {
-		w.must("d", 100, t0.Add(time.Duration(i)*5*time.Minute))
+		clock.Set(t0.Add(time.Duration(i) * 5 * time.Minute))
+		w.must("d", 100)
 	}
 	endA := t0.Add(20 * time.Minute)
-	w.must(model.TypeRunFinished, 10, endA) // seq 7
+	clock.Set(endA)
+	w.must(model.TypeRunFinished, 10)
 	if got, info := w.window(); got != "1,2,3,4,5,6,7" || info.ActiveRunStartSeq != 0 || info.State != model.StateCompleted {
 		t.Fatalf("finished run must survive both the byte limit and per-event TTL at its end: window=%s info=%+v", got, info)
 	}
 
-	// Its TTL counts from the run end, not from each event's creation.
-	if err := s.Sweep(context.Background(), endA.Add(ttl-time.Second)); err != nil {
-		t.Fatalf("Sweep: %v", err)
-	}
+	clock.Set(endA.Add(ttl - time.Second))
+	sweep(t, s)
 	if got, _ := w.window(); got != "1,2,3,4,5,6,7" {
 		t.Fatalf("latest run evicted before HistoryTTL after its end: window=%s", got)
 	}
 
-	// Once run B finishes, run A is ordinary history and the byte limit applies to it.
 	endB := endA.Add(time.Minute)
-	w.must(model.TypeRunStarted, 10, endB)
-	w.must("d", 100, endB)
-	w.must(model.TypeRunFinished, 10, endB) // seqs 8..10
+	clock.Set(endB)
+	w.must(model.TypeRunStarted, 10)
+	w.must("d", 100)
+	w.must(model.TypeRunFinished, 10)
 	if got, _ := w.window(); got != "8,9,10" {
 		t.Fatalf("previous run must become evictable once a newer run finished: window=%s", got)
 	}
-	if err := s.Sweep(context.Background(), endB.Add(ttl)); err != nil {
-		t.Fatalf("Sweep: %v", err)
-	}
+	clock.Set(endB.Add(ttl))
+	sweep(t, s)
 	if got, info := w.window(); got != "" || info.EarliestSeq != 11 || info.LatestSeq != 10 {
 		t.Fatalf("latest run must expire HistoryTTL after its end: window=%q info=%+v", got, info)
 	}
 }
 
 func TestActiveRunQuota(t *testing.T) {
-	now := time.Now().UTC()
 	s := NewMemoryStorage(WithRetention(Retention{MaxActiveRunBytes: size(model.TypeRunStarted, 10) + 2*size("d", 100)}))
 	w := newWriter(t, s, "quota")
 
-	w.must(model.TypeRunStarted, 10, now)
-	w.must("d", 100, now)
-	w.must("d", 100, now)
-	if _, err := w.append("d", 100, now); !errors.Is(err, ErrActiveRunQuotaExceeded) {
+	w.must(model.TypeRunStarted, 10)
+	w.must("d", 100)
+	w.must("d", 100)
+	if _, err := w.append("d", 100); !errors.Is(err, ErrActiveRunQuotaExceeded) {
 		t.Fatalf("want ErrActiveRunQuotaExceeded, got %v", err)
 	}
 	if _, info := w.window(); info.LatestSeq != 3 || info.ActiveRunStartSeq != 1 {
 		t.Fatalf("rejected append must not change the stream: %+v", info)
 	}
-	// A terminal event is exempt, so the run can always end.
-	if info := w.must(model.TypeRunFailed, 1000, now); info.ActiveRunStartSeq != 0 || info.State != model.StateFailed {
+	if info := w.must(model.TypeRunFailed, 1000); info.ActiveRunStartSeq != 0 || info.State != model.StateFailed {
 		t.Fatalf("terminal event must end the run: %+v", info)
 	}
-	// A new run starts with a fresh budget.
-	w.must(model.TypeRunStarted, 10, now)
-	w.must("d", 100, now)
+	w.must(model.TypeRunStarted, 10)
+	w.must("d", 100)
 }
 
 func TestHistoryTTLKeepsEpochAndSeq(t *testing.T) {
 	t0 := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	clock := newTestClock(t0)
 	s := NewMemoryStorage(
 		WithEpochSource(fixedEpochs("ep-ttl")),
-		WithClock(func() time.Time { return t0 }),
+		WithClock(clock.Now),
 		WithRetention(Retention{HistoryTTL: 5 * time.Minute, MetaTTL: time.Hour}),
 	)
 	w := newWriter(t, s, "ttl")
-	w.must("msg", 1, t0)
-	w.must("msg", 1, t0.Add(4*time.Minute))
+	w.must("msg", 1)
+	clock.Set(t0.Add(4 * time.Minute))
+	w.must("msg", 1)
 
-	if err := s.Sweep(context.Background(), t0.Add(6*time.Minute)); err != nil {
-		t.Fatalf("Sweep: %v", err)
-	}
+	clock.Set(t0.Add(6 * time.Minute))
+	sweep(t, s)
 	if got, info := w.window(); got != "2" || info.EarliestSeq != 2 {
 		t.Fatalf("expected only seq 2 after TTL, got %s (%+v)", got, info)
 	}
-	if err := s.Sweep(context.Background(), t0.Add(30*time.Minute)); err != nil {
-		t.Fatalf("Sweep: %v", err)
-	}
+	clock.Set(t0.Add(30 * time.Minute))
+	sweep(t, s)
 	got, info := w.window()
 	if got != "" || info.Epoch != "ep-ttl" || info.LatestSeq != 2 || info.EarliestSeq != 3 {
 		t.Fatalf("empty window must keep epoch and seq counter: window=%q info=%+v", got, info)
 	}
-	if info := w.must("msg", 1, t0.Add(31*time.Minute)); info.LatestSeq != 3 {
+	clock.Set(t0.Add(31 * time.Minute))
+	if info := w.must("msg", 1); info.LatestSeq != 3 {
 		t.Fatalf("seq must continue at 3, got %d", info.LatestSeq)
 	}
 }
@@ -255,26 +276,22 @@ func TestHistoryTTLKeepsEpochAndSeq(t *testing.T) {
 func TestMetaTTLDropsIdleStreamAndRotatesEpoch(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
-	var mu sync.Mutex
-	clock := t0
+	clock := newTestClock(t0)
 	s := NewMemoryStorage(
 		WithEpochSource(fixedEpochs("ep-1", "ep-2", "ep-3")),
-		WithClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }),
+		WithClock(clock.Now),
 		WithRetention(Retention{MetaTTL: time.Hour}),
 	)
 	idle := newWriter(t, s, "idle")
 	newWriter(t, s, "kept")
-	idle.must("msg", 1, t0)
+	idle.must("msg", 1)
 
-	mu.Lock()
-	clock = t0.Add(50 * time.Minute)
-	mu.Unlock()
-	if err := s.Touch(ctx, "kept"); err != nil {
+	clock.Set(t0.Add(50 * time.Minute))
+	if err := s.Touch(ctx, "kept", "missing", ""); err != nil {
 		t.Fatalf("Touch: %v", err)
 	}
-	if err := s.Sweep(ctx, t0.Add(61*time.Minute)); err != nil {
-		t.Fatalf("Sweep: %v", err)
-	}
+	clock.Set(t0.Add(61 * time.Minute))
+	sweep(t, s)
 	if _, ok, _ := s.Stream(ctx, "idle"); ok {
 		t.Fatalf("stream idle beyond MetaTTL must be dropped")
 	}
@@ -297,7 +314,7 @@ func TestAppendCopiesPayload(t *testing.T) {
 		t.Fatalf("EnsureStream: %v", err)
 	}
 	payload := json.RawMessage(`{"text":"original"}`)
-	if _, _, err := s.Append(ctx, "copy", "t", payload, time.Now()); err != nil {
+	if _, _, err := s.Append(ctx, "copy", "t", payload); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 	payload[0] = 'X'
@@ -323,7 +340,7 @@ func TestConcurrentRace(t *testing.T) {
 				case 19:
 					typ = model.TypeRunFinished
 				}
-				if _, err := w.append(typ, 20, time.Now().UTC()); err != nil {
+				if _, err := w.append(typ, 20); err != nil {
 					t.Errorf("append: %v", err)
 					return
 				}
@@ -348,7 +365,7 @@ func TestConcurrentRace(t *testing.T) {
 					return
 				}
 				_, _ = s.List(context.Background())
-				_ = s.Sweep(context.Background(), time.Now())
+				_ = s.Sweep(context.Background())
 			}
 		}()
 	}
@@ -356,15 +373,14 @@ func TestConcurrentRace(t *testing.T) {
 }
 
 func TestOversizedNewestEventIsKept(t *testing.T) {
-	now := time.Now().UTC()
 	s := NewMemoryStorage(WithRetention(Retention{MaxHistoryBytes: size("msg", 100)}))
 	w := newWriter(t, s, "big")
 
-	w.must("msg", 1000, now) // larger than the whole history budget
+	w.must("msg", 1000)
 	if got, info := w.window(); got != "1" || info.EarliestSeq != 1 {
 		t.Fatalf("the newest event must be kept even when it exceeds MaxHistoryBytes: window=%q info=%+v", got, info)
 	}
-	w.must("msg", 10, now)
+	w.must("msg", 10)
 	if got, _ := w.window(); got != "2" {
 		t.Fatalf("an older oversized event must go once a newer one exists: window=%q", got)
 	}

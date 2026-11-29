@@ -2,29 +2,85 @@ package broker
 
 import (
 	"context"
+	"sync"
 
 	"github.com/muyuzhong/seamline/internal/model"
 )
 
 type Subscription struct {
-	// Epoch is the session stream epoch every delivered seq belongs to.
 	Epoch  string
 	Events <-chan model.Delivery
 	Cancel func()
 	Err    func() error
 }
 
-// subSnapshot is captured in the same actor.mu critical section that registers liveCh.
 type subSnapshot struct {
-	epoch             string
-	seq               uint64
-	activeRunStartSeq uint64
+	head     model.Cursor
+	runStart uint64
 }
 
-// cursor is the client's resume position ("" epoch and seq 0 mean a fresh subscription).
-type cursor struct {
-	epoch string
-	seq   uint64
+type subscriber struct {
+	live     chan model.Delivery
+	out      chan model.Delivery
+	stop     chan struct{}
+	stopOnce sync.Once
+	errMu    sync.Mutex
+	err      error
+}
+
+func newSubscriber(buffer int) *subscriber {
+	return &subscriber{
+		live: make(chan model.Delivery, buffer),
+		out:  make(chan model.Delivery),
+		stop: make(chan struct{}),
+	}
+}
+
+func (s *subscriber) cancel() {
+	s.stopOnce.Do(func() { close(s.stop) })
+}
+
+func (s *subscriber) fail(err error) {
+	if err == nil {
+		return
+	}
+	s.errMu.Lock()
+	defer s.errMu.Unlock()
+	if s.err == nil {
+		s.err = err
+	}
+}
+
+func (s *subscriber) Err() error {
+	s.errMu.Lock()
+	defer s.errMu.Unlock()
+	return s.err
+}
+
+func (b *Broker) Subscribe(ctx context.Context, sessionID string, after model.Cursor) (*Subscription, error) {
+	if err := b.checkOpen(ctx); err != nil {
+		return nil, err
+	}
+	if sessionID == "" {
+		return nil, ErrInvalidInput
+	}
+	actor, err := b.acquireActor(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer actor.unpin()
+
+	if err := b.reserveSubSlot(); err != nil {
+		return nil, err
+	}
+	sub := newSubscriber(b.cfg.SubscriberBufferSize)
+	snap, err := b.attach(ctx, actor, sub)
+	if err != nil {
+		b.subWg.Done()
+		return nil, err
+	}
+	go b.pump(ctx, actor, sub, after, snap)
+	return &Subscription{Epoch: snap.head.Epoch, Events: sub.out, Cancel: sub.cancel, Err: sub.Err}, nil
 }
 
 func (b *Broker) reserveSubSlot() error {
@@ -37,129 +93,65 @@ func (b *Broker) reserveSubSlot() error {
 	return nil
 }
 
-func (b *Broker) registerSubscriber(ctx context.Context, actor *sessionActor, sub *subState) (subSnapshot, error) {
+func (b *Broker) attach(ctx context.Context, actor *sessionActor, sub *subscriber) (subSnapshot, error) {
 	actor.mu.Lock()
 	defer actor.mu.Unlock()
-
+	// Checked under actor.mu so Close, which drops subscribers under actor.mu, cannot miss this one.
 	if err := b.checkOpen(ctx); err != nil {
 		return subSnapshot{}, err
 	}
-	actor.subscribers[sub] = struct{}{}
-	actor.touch()
-	return subSnapshot{epoch: actor.epoch, seq: actor.latestSeq, activeRunStartSeq: actor.activeRunStartSeq}, nil
+	return actor.attachLocked(sub), nil
 }
 
-// Subscribe resumes the session after (afterEpoch, afterSeq). An empty epoch with seq 0 is a fresh
-// subscription. Any other cursor that cannot be continued gaplessly (different epoch, seq evicted
-// from the hot window, or seq ahead of the stream) first receives one cursor reset and then the
-// retained window and live events.
-func (b *Broker) Subscribe(ctx context.Context, sessionID string, afterSeq uint64, afterEpoch string) (*Subscription, error) {
-	if err := b.checkOpen(ctx); err != nil {
-		return nil, err
-	}
-	if sessionID == "" {
-		return nil, ErrInvalidInput
-	}
-
-	actor, err := b.acquireActor(ctx, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	defer actor.unpin()
-
-	if err := b.reserveSubSlot(); err != nil {
-		return nil, err
-	}
-	sub := &subState{
-		liveCh: make(chan model.Delivery, b.cfg.SubscriberBufferSize),
-		stopCh: make(chan struct{}),
-	}
-	snap, err := b.registerSubscriber(ctx, actor, sub)
-	if err != nil {
-		b.subWg.Done()
-		return nil, err
-	}
-
-	outCh := make(chan model.Delivery)
-	go b.runSubscriberPump(ctx, sessionID, actor, sub, outCh, cursor{epoch: afterEpoch, seq: afterSeq}, snap)
-	return &Subscription{Epoch: snap.epoch, Events: outCh, Cancel: sub.cancel, Err: sub.getErr}, nil
-}
-
-func detachSubscriber(actor *sessionActor, sub *subState) {
-	actor.mu.Lock()
-	if _, ok := actor.subscribers[sub]; ok {
-		delete(actor.subscribers, sub)
-		close(sub.liveCh)
-	}
-	actor.touch()
-	actor.mu.Unlock()
-}
-
-func (b *Broker) runSubscriberPump(
-	ctx context.Context,
-	sessionID string,
-	actor *sessionActor,
-	sub *subState,
-	outCh chan<- model.Delivery,
-	cur cursor,
-	snap subSnapshot,
-) {
+func (b *Broker) pump(ctx context.Context, actor *sessionActor, sub *subscriber, after model.Cursor, snap subSnapshot) {
 	defer b.subWg.Done()
-	defer close(outCh)
-	defer detachSubscriber(actor, sub)
+	defer close(sub.out)
+	defer actor.detach(sub)
 
-	if !b.replayCatchUp(ctx, sessionID, sub, outCh, cur, snap) {
-		return
+	if sub.replay(ctx, actor, after, snap) {
+		sub.forward(ctx)
 	}
-	b.drainLiveStream(ctx, sub, outCh, snap.seq)
 }
 
-// checkPumpStop reports whether the subscription has ended. Eviction and Broker.Close both
-// close stopCh (after setting the error), so a pump only watches ctx and stopCh.
-func checkPumpStop(ctx context.Context, sub *subState) bool {
+func (s *subscriber) stopped(ctx context.Context) bool {
 	select {
 	case <-ctx.Done():
-		sub.setErr(ctx.Err())
+		s.fail(ctx.Err())
 		return true
-	case <-sub.stopCh:
+	case <-s.stop:
 		return true
 	default:
 		return false
 	}
 }
 
-// drainLiveStream forwards live events. Registration and the snapshot share one critical
-// section, so every live event is newer than snapSeq; the filter is defense in depth.
-func (b *Broker) drainLiveStream(ctx context.Context, sub *subState, outCh chan<- model.Delivery, snapSeq uint64) {
-	for {
-		select {
-		case <-ctx.Done():
-			sub.setErr(ctx.Err())
-			return
-		case <-sub.stopCh:
-			return
-		case d, ok := <-sub.liveCh:
-			if !ok {
-				return
-			}
-			if d.Event.Seq > snapSeq && !b.sendOut(ctx, sub, outCh, d) {
-				return
-			}
-		}
-	}
-}
-
-func (b *Broker) sendOut(ctx context.Context, sub *subState, outCh chan<- model.Delivery, d model.Delivery) bool {
-	if checkPumpStop(ctx, sub) {
+func (s *subscriber) send(ctx context.Context, d model.Delivery) bool {
+	if s.stopped(ctx) {
 		return false
 	}
 	select {
-	case outCh <- d:
+	case s.out <- d:
 		return true
 	case <-ctx.Done():
-		sub.setErr(ctx.Err())
+		s.fail(ctx.Err())
 		return false
-	case <-sub.stopCh:
+	case <-s.stop:
 		return false
+	}
+}
+
+func (s *subscriber) forward(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			s.fail(ctx.Err())
+			return
+		case <-s.stop:
+			return
+		case d, ok := <-s.live:
+			if !ok || !s.send(ctx, d) {
+				return
+			}
+		}
 	}
 }

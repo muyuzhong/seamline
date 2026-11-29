@@ -2,20 +2,18 @@ package hotwindow
 
 import (
 	"encoding/json"
+	"sort"
 	"time"
 
 	"github.com/muyuzhong/seamline/internal/model"
 )
 
-// eventOverheadBytes approximates the fixed per-event bookkeeping cost so that floods of tiny
-// events are still bounded by the byte limits.
 const eventOverheadBytes = 64
 
 func eventSize(ev model.Event) int64 {
 	return int64(len(ev.Payload)+len(ev.Type)) + eventOverheadBytes
 }
 
-// finishedRun remembers the most recently finished run, which retention treats specially.
 type finishedRun struct {
 	start   uint64
 	end     uint64
@@ -26,22 +24,52 @@ func (r finishedRun) contains(seq uint64) bool {
 	return r.end != 0 && seq >= r.start && seq <= r.end
 }
 
-// stream is one session stream incarnation. All methods run under MemoryStorage.mu.
-type stream struct {
-	epoch       string
-	top         uint64
-	events      []model.Event
-	bytes       int64
-	activeBytes int64
-	pin         uint64 // active_run_start_seq; 0 when no run is active
-	lastRun     finishedRun
-	state       model.SessionState
-	createdAt   time.Time
-	updatedAt   time.Time
-	touchedAt   time.Time
+type runState struct {
+	state model.SessionState
+	start uint64
+	bytes int64
+	last  finishedRun
 }
 
-func (s *stream) info(sessionID string) model.SessionMeta {
+func (r runState) active() bool {
+	return r.start != 0
+}
+
+func (r runState) pins(seq uint64) bool {
+	return r.active() && seq >= r.start
+}
+
+func (r runState) next(ev model.Event, now time.Time) runState {
+	terminal, isTerminal := model.TerminalState(ev.Type)
+	switch {
+	case !r.active() && ev.Type == model.TypeRunStarted:
+		return runState{state: model.StateRunning, start: ev.Seq, bytes: eventSize(ev), last: r.last}
+	case r.active() && isTerminal:
+		return runState{state: terminal, last: finishedRun{start: r.start, end: ev.Seq, endedAt: now}}
+	case r.active():
+		r.bytes += eventSize(ev)
+	}
+	return r
+}
+
+type stream struct {
+	limits    Retention
+	epoch     string
+	top       uint64
+	events    []model.Event
+	bytes     int64
+	run       runState
+	createdAt time.Time
+	updatedAt time.Time
+	touchedAt time.Time
+}
+
+func newStream(epoch string, now time.Time, limits Retention) *stream {
+	created := now.UTC()
+	return &stream{limits: limits, epoch: epoch, run: runState{state: model.StateIdle}, createdAt: created, updatedAt: created}
+}
+
+func (s *stream) meta(sessionID string) model.SessionMeta {
 	earliest := s.top + 1
 	if len(s.events) > 0 {
 		earliest = s.events[0].Seq
@@ -49,75 +77,55 @@ func (s *stream) info(sessionID string) model.SessionMeta {
 	return model.SessionMeta{
 		SessionID:         sessionID,
 		Epoch:             s.epoch,
+		State:             s.run.state,
 		EarliestSeq:       earliest,
 		LatestSeq:         s.top,
-		ActiveRunStartSeq: s.pin,
-		State:             s.state,
+		ActiveRunStartSeq: s.run.start,
 		CreatedAt:         s.createdAt,
 		UpdatedAt:         s.updatedAt,
 	}
 }
 
-// nextRun is the run state machine: only run_started while no run is active opens a run (at
-// seq), a terminal event ends the active run, and every other event leaves the run as is.
-func (s *stream) nextRun(eventType string, seq uint64) (uint64, model.SessionState) {
-	running := s.pin != 0
-	if eventType == model.TypeRunStarted && !running {
-		return seq, model.StateRunning
-	}
-	if terminal, ok := model.TerminalState(eventType); ok && running {
-		return 0, terminal
-	}
-	return s.pin, s.state
+func (s *stream) touch(now time.Time) {
+	s.touchedAt = now
 }
 
-// activeBytesAfter is the active run's retained size once ev is appended with run pin (0 when ev
-// leaves no run, so a terminal event is never rejected by the active-run quota).
-func (s *stream) activeBytesAfter(ev model.Event, pin uint64) int64 {
-	switch {
-	case pin == 0:
-		return 0
-	case pin == s.pin:
-		return s.activeBytes + eventSize(ev)
-	default:
-		return eventSize(ev)
-	}
+func (s *stream) expired(now time.Time) bool {
+	return now.Sub(s.touchedAt) > s.limits.MetaTTL
 }
 
-// appendEvent commits the next event with the run bookkeeping it implies. It changes nothing
-// when the active-run quota rejects the event.
-func (s *stream) appendEvent(eventType string, payload json.RawMessage, now time.Time, r Retention) (model.Event, error) {
-	ev := model.Event{Seq: s.top + 1, Epoch: s.epoch, Type: eventType, Payload: payload, CreatedAt: now}
-	pin, state := s.nextRun(eventType, ev.Seq)
-	active := s.activeBytesAfter(ev, pin)
-	if active > r.MaxActiveRunBytes {
+func (s *stream) after(seq uint64) []model.Event {
+	i := sort.Search(len(s.events), func(i int) bool { return s.events[i].Seq > seq })
+	return append([]model.Event(nil), s.events[i:]...)
+}
+
+func (s *stream) append(eventType string, payload json.RawMessage, now time.Time) (model.Event, error) {
+	ev := model.Event{Seq: s.top + 1, Epoch: s.epoch, Type: eventType, Payload: payload, CreatedAt: now.UTC()}
+	next := s.run.next(ev, now)
+	if next.bytes > s.limits.MaxActiveRunBytes {
 		return model.Event{}, ErrActiveRunQuotaExceeded
 	}
 	if payload != nil {
 		ev.Payload = append(json.RawMessage(nil), payload...)
 	}
-	if s.pin != 0 && pin == 0 {
-		s.lastRun = finishedRun{start: s.pin, end: ev.Seq, endedAt: now}
-	}
 	s.events = append(s.events, ev)
 	s.bytes += eventSize(ev)
-	s.activeBytes = active
-	s.pin, s.state, s.top, s.updatedAt = pin, state, ev.Seq, now
+	s.run, s.top, s.updatedAt = next, ev.Seq, ev.CreatedAt
+	s.touch(now)
+	s.evict(now)
 	return ev, nil
 }
 
-// evict drops the oldest evictable events. It stops at the first event it must keep, so the
-// retained window is always contiguous.
-func (s *stream) evict(now time.Time, r Retention) {
+func (s *stream) evict(now time.Time) {
 	n := 0
-	for n < len(s.events) && s.evictable(n, now, r) {
+	for n < len(s.events) && s.evictable(n, now) {
 		s.bytes -= eventSize(s.events[n])
 		n++
 	}
 	if n == 0 {
 		return
 	}
-	// Zero evicted slots so their payloads become garbage even if no later append reallocates.
+	// Zero evicted slots so their payloads can be collected before the backing array is reallocated.
 	clear(s.events[:n])
 	s.events = s.events[n:]
 	if len(s.events) == 0 {
@@ -125,21 +133,16 @@ func (s *stream) evict(now time.Time, r Retention) {
 	}
 }
 
-// evictable applies the retention rules to the event at index i:
-//   - the active run (seq >= pin) is never evicted;
-//   - the latest finished run expires HistoryTTL after the run ended and ignores the byte limit;
-//   - other history expires HistoryTTL after creation or when history exceeds MaxHistoryBytes,
-//     but the newest event is always kept.
-func (s *stream) evictable(i int, now time.Time, r Retention) bool {
+func (s *stream) evictable(i int, now time.Time) bool {
 	ev := s.events[i]
-	if s.pin != 0 && ev.Seq >= s.pin {
+	if s.run.pins(ev.Seq) {
 		return false
 	}
-	if s.lastRun.contains(ev.Seq) {
-		return now.Sub(s.lastRun.endedAt) >= r.HistoryTTL
+	if s.run.last.contains(ev.Seq) {
+		return now.Sub(s.run.last.endedAt) >= s.limits.HistoryTTL
 	}
-	if now.Sub(ev.CreatedAt) >= r.HistoryTTL {
+	if now.Sub(ev.CreatedAt) >= s.limits.HistoryTTL {
 		return true
 	}
-	return s.bytes-s.activeBytes > r.MaxHistoryBytes && i < len(s.events)-1
+	return s.bytes-s.run.bytes > s.limits.MaxHistoryBytes && i < len(s.events)-1
 }

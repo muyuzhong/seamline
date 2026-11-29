@@ -12,8 +12,6 @@ import (
 	"github.com/muyuzhong/seamline/internal/model"
 )
 
-// A publish whose response outlives the client timeout may already be committed, so it must be
-// retried with the same idempotency key instead of failing the run.
 func TestPublishRetriesClientTimeoutWithSameKey(t *testing.T) {
 	var (
 		mu   sync.Mutex
@@ -27,7 +25,7 @@ func TestPublishRetriesClientTimeoutWithSameKey(t *testing.T) {
 		first := len(keys) == 1
 		mu.Unlock()
 		if first {
-			select { // answer only after the client has given up
+			select {
 			case <-r.Context().Done():
 			case <-time.After(2 * time.Second):
 			}

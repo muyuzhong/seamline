@@ -14,42 +14,32 @@ import (
 )
 
 var (
-	ErrSlowSubscriber = errors.New("subscriber evicted due to slow consumption")
-	// ErrInsufficientState ends a subscription whose catch-up replay found a hole in the
-	// history; the client must reconnect with its last cursor to get a cursor_reset.
-	ErrInsufficientState = errors.New("subscriber evicted: event history has a gap")
-	ErrInvalidInput      = errors.New("invalid publish request")
-	ErrEventTooLarge     = errors.New("event payload exceeds the maximum event size")
-	// ErrActiveRunQuotaExceeded is returned when an event would grow the active run beyond
-	// the storage's MaxActiveRunBytes. Terminal events are never rejected by it.
+	ErrSlowSubscriber         = errors.New("subscriber evicted due to slow consumption")
+	ErrInsufficientState      = errors.New("subscriber evicted: event history has a gap")
+	ErrInvalidInput           = errors.New("invalid publish request")
+	ErrEventTooLarge          = errors.New("event payload exceeds the maximum event size")
 	ErrActiveRunQuotaExceeded = hotwindow.ErrActiveRunQuotaExceeded
 	ErrBrokerClosed           = errors.New("broker closed")
 )
 
 const (
-	defaultSubscriberBufferSize = 128
-	defaultIdleSessionTTL       = 30 * time.Minute
-	defaultSweepInterval        = 1 * time.Minute
-
+	DefaultSubscriberBufferSize = 128
+	DefaultIdleSessionTTL       = 30 * time.Minute
 	DefaultMaxEventBytes        = 256 << 10
 	DefaultActiveRunIdleTimeout = 2 * time.Minute
 	DefaultIdempotencyWindow    = 5 * time.Minute
+
+	defaultSweepInterval = time.Minute
 )
 
 type Config struct {
-	SubscriberBufferSize int           // default 128 if <= 0
-	IdleSessionTTL       time.Duration // default 30m if <= 0
-	SweepInterval        time.Duration // default 1m if <= 0
-	// InstanceID identifies this broker process (random 12-char hex if empty). Session
-	// cursors use the per-session stream epoch from storage, not this value.
-	InstanceID string
-	// MaxEventBytes bounds the payload of one publish (default 256 KiB).
-	MaxEventBytes int
-	// ActiveRunIdleTimeout ends an active run with run_failed {"reason":"idle_timeout"} when
-	// no event was published in it for this long (default 2m).
+	SubscriberBufferSize int
+	IdleSessionTTL       time.Duration
+	SweepInterval        time.Duration
+	InstanceID           string
+	MaxEventBytes        int
 	ActiveRunIdleTimeout time.Duration
-	// IdempotencyWindow is how long an idempotency_key deduplicates retries (default 5m).
-	IdempotencyWindow time.Duration
+	IdempotencyWindow    time.Duration
 }
 
 func orDefault[T int | time.Duration](v, def T) T {
@@ -60,8 +50,8 @@ func orDefault[T int | time.Duration](v, def T) T {
 }
 
 func normalizeConfig(cfg Config) Config {
-	cfg.SubscriberBufferSize = orDefault(cfg.SubscriberBufferSize, defaultSubscriberBufferSize)
-	cfg.IdleSessionTTL = orDefault(cfg.IdleSessionTTL, defaultIdleSessionTTL)
+	cfg.SubscriberBufferSize = orDefault(cfg.SubscriberBufferSize, DefaultSubscriberBufferSize)
+	cfg.IdleSessionTTL = orDefault(cfg.IdleSessionTTL, DefaultIdleSessionTTL)
 	cfg.SweepInterval = orDefault(cfg.SweepInterval, defaultSweepInterval)
 	cfg.MaxEventBytes = orDefault(cfg.MaxEventBytes, DefaultMaxEventBytes)
 	cfg.ActiveRunIdleTimeout = orDefault(cfg.ActiveRunIdleTimeout, DefaultActiveRunIdleTimeout)
@@ -106,25 +96,21 @@ func randomHex(numBytes int) string {
 	return hex.EncodeToString(buf)
 }
 
-// InstanceID identifies this broker process. It is not a session cursor epoch.
 func (b *Broker) InstanceID() string {
 	return b.cfg.InstanceID
 }
 
-// MaxEventBytes is the largest accepted event payload.
 func (b *Broker) MaxEventBytes() int {
 	return b.cfg.MaxEventBytes
 }
 
-// activeActorCount returns the number of in-memory session actors (used by tests).
 func (b *Broker) activeActorCount() int {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return len(b.actors)
 }
 
-// checkOpen fails once the broker is closed or ctx is done. It needs no lock: Close closes doneCh
-// in the same b.mu critical section that sets closed.
+// checkOpen needs no lock: Close closes doneCh inside the b.mu section that sets closed.
 func (b *Broker) checkOpen(ctx context.Context) error {
 	select {
 	case <-b.doneCh:
@@ -134,7 +120,46 @@ func (b *Broker) checkOpen(ctx context.Context) error {
 	}
 }
 
-// CreateSession creates the session stream (with a fresh epoch) if it does not exist yet.
+func (b *Broker) acquireActor(ctx context.Context, sessionID string) (*sessionActor, error) {
+	if actor, err := b.pinnedActor(sessionID); err != nil || actor != nil {
+		return actor, err
+	}
+	// Storage I/O runs outside b.mu so a slow stream never blocks other sessions.
+	meta, err := b.store.EnsureStream(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return b.registerActor(newSessionActor(meta, b.store, b.cfg.IdempotencyWindow))
+}
+
+func (b *Broker) pinnedActor(sessionID string) (*sessionActor, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return nil, ErrBrokerClosed
+	}
+	actor := b.actors[sessionID]
+	if actor != nil {
+		actor.pin()
+	}
+	return actor, nil
+}
+
+func (b *Broker) registerActor(candidate *sessionActor) (*sessionActor, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil, ErrBrokerClosed
+	}
+	if existing, ok := b.actors[candidate.sessionID]; ok {
+		existing.pin()
+		return existing, nil
+	}
+	candidate.pin()
+	b.actors[candidate.sessionID] = candidate
+	return candidate, nil
+}
+
 func (b *Broker) CreateSession(ctx context.Context, sessionID string) (model.SessionMeta, error) {
 	if err := b.checkOpen(ctx); err != nil {
 		return model.SessionMeta{}, err
@@ -145,8 +170,6 @@ func (b *Broker) CreateSession(ctx context.Context, sessionID string) (model.Ses
 	return b.store.EnsureStream(ctx, sessionID)
 }
 
-// Inspect reads a session from storage, which is authoritative because every append writes the
-// event and the session state together.
 func (b *Broker) Inspect(ctx context.Context, sessionID string) (model.SessionSnapshot, bool, error) {
 	if err := b.checkOpen(ctx); err != nil {
 		return model.SessionSnapshot{}, false, err
@@ -176,32 +199,29 @@ func (b *Broker) ListSessions(ctx context.Context) ([]model.SessionSnapshot, err
 	return out, nil
 }
 
-// subscriberCount looks up a live actor under b.mu.RLock and locks it only after releasing b.mu.
 func (b *Broker) subscriberCount(sessionID string) int {
 	b.mu.RLock()
 	actor := b.actors[sessionID]
 	b.mu.RUnlock()
+	// Lock the actor only after releasing b.mu: b.mu must never wait on actor.mu.
 	if actor == nil {
 		return 0
 	}
-	actor.mu.Lock()
-	defer actor.mu.Unlock()
-	return len(actor.subscribers)
+	return actor.subscriberCount()
 }
 
 func (b *Broker) Close() error {
 	b.mu.Lock()
-	var oldActors map[string]*sessionActor
+	var actors map[string]*sessionActor
 	if !b.closed {
 		b.closed = true
 		close(b.doneCh)
-		oldActors = b.actors
-		b.actors = make(map[string]*sessionActor)
+		actors, b.actors = b.actors, make(map[string]*sessionActor)
 	}
 	b.mu.Unlock()
 
-	for _, actor := range oldActors {
-		actor.closeSubscribersWithErr(ErrBrokerClosed)
+	for _, actor := range actors {
+		actor.closeSubscribers(ErrBrokerClosed)
 	}
 	b.sweepWg.Wait()
 	b.subWg.Wait()

@@ -15,7 +15,6 @@ const (
 	StateInterrupted SessionState = "interrupted"
 )
 
-// Event types the broker interprets. Every other type is opaque to Seamline.
 const (
 	TypeRunStarted     = "run_started"
 	TypeRunFinished    = "run_finished"
@@ -23,7 +22,6 @@ const (
 	TypeRunInterrupted = "run_interrupted"
 )
 
-// TerminalState returns the state a terminal event type ends a run in.
 func TerminalState(eventType string) (SessionState, bool) {
 	switch eventType {
 	case TypeRunFinished:
@@ -37,7 +35,6 @@ func TerminalState(eventType string) (SessionState, bool) {
 	}
 }
 
-// Event is the single, payload-opaque unit of a session stream. Its cursor is <Epoch>:<Seq>.
 type Event struct {
 	Seq       uint64          `json:"seq"`
 	Epoch     string          `json:"epoch"`
@@ -46,11 +43,14 @@ type Event struct {
 	CreatedAt time.Time       `json:"created_at"`
 }
 
+func (e Event) Cursor() Cursor {
+	return Cursor{Epoch: e.Epoch, Seq: e.Seq}
+}
+
 type PublishRequest struct {
-	Type    string          `json:"type"`
-	Payload json.RawMessage `json:"payload,omitempty"`
-	// IdempotencyKey deduplicates retries within the broker's idempotency window.
-	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	Type           string          `json:"type"`
+	Payload        json.RawMessage `json:"payload,omitempty"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 }
 
 type PublishResult struct {
@@ -59,14 +59,16 @@ type PublishResult struct {
 	Deduplicated bool   `json:"deduplicated,omitempty"`
 }
 
-// Cursor reset reasons carried by CursorReset.
+func (r PublishResult) Cursor() Cursor {
+	return Cursor{Epoch: r.Epoch, Seq: r.Seq}
+}
+
 const (
 	ResetEpochMismatch = "epoch_mismatch"
 	ResetCursorExpired = "cursor_expired"
 	ResetCursorAhead   = "cursor_ahead"
 )
 
-// CursorReset tells a resuming subscriber that its cursor cannot be continued gaplessly.
 type CursorReset struct {
 	Reason            string `json:"reason"`
 	RequestedEpoch    string `json:"requested_epoch"`
@@ -84,7 +86,6 @@ const (
 	DeliveryCursorReset DeliveryKind = "cursor_reset"
 )
 
-// Delivery is one item of a subscription: a business event or a cursor reset notice.
 type Delivery struct {
 	Kind  DeliveryKind
 	Event Event
@@ -92,17 +93,14 @@ type Delivery struct {
 }
 
 type SessionMeta struct {
-	SessionID string       `json:"session_id"`
-	Epoch     string       `json:"epoch"`
-	State     SessionState `json:"state"`
-	// EarliestSeq is the first retained seq (LatestSeq+1 when nothing is retained).
-	EarliestSeq uint64 `json:"earliest_seq"`
-	// LatestSeq is the highest seq ever assigned in this epoch; it survives eviction.
-	LatestSeq uint64 `json:"latest_seq"`
-	// ActiveRunStartSeq is the first seq of the active run (0 when no run is active).
-	ActiveRunStartSeq uint64    `json:"active_run_start_seq"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	SessionID         string       `json:"session_id"`
+	Epoch             string       `json:"epoch"`
+	State             SessionState `json:"state"`
+	EarliestSeq       uint64       `json:"earliest_seq"`
+	LatestSeq         uint64       `json:"latest_seq"`
+	ActiveRunStartSeq uint64       `json:"active_run_start_seq"`
+	CreatedAt         time.Time    `json:"created_at"`
+	UpdatedAt         time.Time    `json:"updated_at"`
 }
 
 type SessionSnapshot struct {

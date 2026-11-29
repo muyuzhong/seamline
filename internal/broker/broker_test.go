@@ -23,7 +23,7 @@ func TestPublishAssignsSeqAndFansOutOpaquePayload(t *testing.T) {
 		t.Fatalf("expected a 12-char random instance id, got %q", b.InstanceID())
 	}
 
-	sub, err := b.Subscribe(ctx, "opaque", 0, "")
+	sub, err := b.Subscribe(ctx, "opaque", model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -73,7 +73,7 @@ func TestPublishValidation(t *testing.T) {
 			t.Fatalf("%s: want %v, got %v", tc.name, tc.want, err)
 		}
 	}
-	if _, err := b.Subscribe(ctx, "", 0, ""); !errors.Is(err, ErrInvalidInput) {
+	if _, err := b.Subscribe(ctx, "", model.Cursor{}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("Subscribe with empty session: want ErrInvalidInput, got %v", err)
 	}
 	if res := mustPublish(t, b, "s", ev("x", `"`+strings.Repeat("x", 62)+`"`)); res.Seq != 1 {
@@ -87,7 +87,7 @@ func TestAppendFailureLeavesNoTrace(t *testing.T) {
 	b := New(st, Config{})
 	closeBroker(t, b)
 
-	sub, err := b.Subscribe(ctx, "s", 0, "")
+	sub, err := b.Subscribe(ctx, "s", model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestAppendFailureLeavesNoTrace(t *testing.T) {
 	if _, err := b.Publish(ctx, "s", ev(model.TypeRunFinished, "")); !errors.Is(err, errInjectedStorage) {
 		t.Fatalf("want injected failure, got %v", err)
 	}
-	// Nothing about the failed event may survive: no seq consumed, run still active.
+
 	if meta := mustInspect(t, b, "s"); meta.LatestSeq != 1 || meta.State != model.StateRunning || meta.ActiveRunStartSeq != 1 {
 		t.Fatalf("failed append changed the session: %+v", meta)
 	}
@@ -115,7 +115,6 @@ func TestAppendFailureLeavesNoTrace(t *testing.T) {
 	}
 }
 
-// subscriberClient tracks a subscriber's cursor and fails on any gap or duplicate.
 type subscriberClient struct {
 	epoch string
 	seq   uint64
@@ -188,8 +187,6 @@ func Test50ConcurrentSubscribersZeroGapZeroDuplicate(t *testing.T) {
 	done.Wait()
 }
 
-// runConcurrentSubscriber: subscribers 0-9 attach before publishing starts, 10-29 join fresh at a
-// random time mid-stream, 30-49 drop twice and resume from their cursor.
 func runConcurrentSubscriber(ctx context.Context, t *testing.T, b *Broker, sid string, idx int, total uint64, ready *sync.WaitGroup) *subscriberClient {
 	rng := rand.New(rand.NewSource(int64(1000 + idx)))
 	c := &subscriberClient{texts: make(map[uint64]string)}
@@ -201,7 +198,7 @@ func runConcurrentSubscriber(ctx context.Context, t *testing.T, b *Broker, sid s
 		drops = 2
 	}
 	for c.seq < total {
-		sub, err := b.Subscribe(ctx, sid, c.seq, c.epoch)
+		sub, err := b.Subscribe(ctx, sid, model.Cursor{Epoch: c.epoch, Seq: c.seq})
 		if idx < 10 && c.seq == 0 {
 			ready.Done()
 		}
@@ -242,12 +239,12 @@ func TestSlowSubscriberEviction(t *testing.T) {
 	b := New(hotwindow.NewMemoryStorage(), Config{SubscriberBufferSize: 4})
 	closeBroker(t, b)
 
-	slow, err := b.Subscribe(ctx, "slow", 0, "")
+	slow, err := b.Subscribe(ctx, "slow", model.Cursor{})
 	if err != nil {
 		t.Fatalf("slow Subscribe: %v", err)
 	}
 	defer slow.Cancel()
-	fast, err := b.Subscribe(ctx, "slow", 0, "")
+	fast, err := b.Subscribe(ctx, "slow", model.Cursor{})
 	if err != nil {
 		t.Fatalf("fast Subscribe: %v", err)
 	}
@@ -304,7 +301,7 @@ func TestIdleSessionEvictionAndTransparentReload(t *testing.T) {
 
 	mustPublish(t, b, "idle", ev("msg", textPayload("first")))
 	mustPublish(t, b, "idle", ev("msg", textPayload("second")))
-	busy, err := b.Subscribe(ctx, "busy", 0, "") // a subscriber keeps its actor
+	busy, err := b.Subscribe(ctx, "busy", model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe busy: %v", err)
 	}
@@ -322,7 +319,7 @@ func TestIdleSessionEvictionAndTransparentReload(t *testing.T) {
 	if res := mustPublish(t, b, "idle", ev("msg", textPayload("third"))); res.Seq != 3 {
 		t.Fatalf("seq must continue after reload: %+v", res)
 	}
-	sub, err := b.Subscribe(ctx, "idle", 0, "")
+	sub, err := b.Subscribe(ctx, "idle", model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -354,7 +351,7 @@ func TestCreateSessionInspectAndClose(t *testing.T) {
 	var open []*Subscription
 	for i := 0; i < 20; i++ {
 		subCtx, subCancel := context.WithCancel(ctx)
-		s, err := b.Subscribe(subCtx, "explicit-1", 0, "")
+		s, err := b.Subscribe(subCtx, "explicit-1", model.Cursor{})
 		if err != nil {
 			subCancel()
 			t.Fatalf("Subscribe %d: %v", i, err)
@@ -374,7 +371,6 @@ func TestCreateSessionInspectAndClose(t *testing.T) {
 		t.Fatalf("Inspect must report live subscribers")
 	}
 
-	// Close waits for the sweeper and every subscriber pump, so returning proves none leaked.
 	closed := make(chan error, 1)
 	go func() { closed <- b.Close() }()
 	select {
@@ -398,7 +394,7 @@ func TestCreateSessionInspectAndClose(t *testing.T) {
 	if _, err := b.Publish(ctx, "explicit-1", ev("x", "")); !errors.Is(err, ErrBrokerClosed) {
 		t.Fatalf("Publish after Close: %v", err)
 	}
-	if _, err := b.Subscribe(ctx, "explicit-1", 0, ""); !errors.Is(err, ErrBrokerClosed) {
+	if _, err := b.Subscribe(ctx, "explicit-1", model.Cursor{}); !errors.Is(err, ErrBrokerClosed) {
 		t.Fatalf("Subscribe after Close: %v", err)
 	}
 }
@@ -426,7 +422,6 @@ func TestSlowStorageOnSessionADoesNotBlockOtherSessions(t *testing.T) {
 		t.Fatalf("slow-A did not enter Append")
 	}
 
-	// These wait on slow-A's actor.mu but must not hold b.mu while doing so.
 	inspectA := make(chan struct{})
 	go func() {
 		_, _, _ = b.Inspect(ctx, "slow-A")
@@ -445,7 +440,7 @@ func TestSlowStorageOnSessionADoesNotBlockOtherSessions(t *testing.T) {
 			fast <- err
 			return
 		}
-		sub, err := b.Subscribe(ctx, "fast-B", 0, "")
+		sub, err := b.Subscribe(ctx, "fast-B", model.Cursor{})
 		if err != nil {
 			fast <- err
 			return
