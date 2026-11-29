@@ -16,6 +16,7 @@ var (
 	ErrNoActiveRun            = errors.New("hotwindow: no active run")
 	ErrRunMismatch            = errors.New("hotwindow: run_id is not the active run")
 	ErrApprovalNotPending     = errors.New("hotwindow: interrupt_id has no pending approval")
+	ErrRunNotInterruptible    = errors.New("hotwindow: the active run has no run_id and cannot be interrupted")
 )
 
 const (
@@ -51,9 +52,9 @@ func (r Retention) normalized() Retention {
 type Storage interface {
 	EnsureStream(ctx context.Context, sessionID string) (model.SessionMeta, error)
 	Stream(ctx context.Context, sessionID string) (model.SessionMeta, bool, error)
-	Append(ctx context.Context, sessionID string, e model.Entry) (model.Event, model.SessionMeta, error)
+	Append(ctx context.Context, sessionID string, e model.Entry) ([]model.Event, model.SessionMeta, error)
 	ReadAfter(ctx context.Context, sessionID string, afterSeq uint64) ([]model.Event, model.SessionMeta, error)
-	AppendCommand(ctx context.Context, sessionID string, e model.Entry) (model.Event, model.SessionMeta, error)
+	AppendCommand(ctx context.Context, sessionID string, e model.Entry) ([]model.Event, model.SessionMeta, error)
 	ReadCommandsAfter(ctx context.Context, sessionID string, afterSeq uint64) ([]model.Event, model.SessionMeta, error)
 	RenewLease(ctx context.Context, sessionID, runID string, ttl time.Duration) (model.SessionMeta, error)
 	Touch(ctx context.Context, sessionIDs ...string) error

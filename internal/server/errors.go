@@ -20,6 +20,7 @@ const (
 	codeNoActiveRun            = "no_active_run"
 	codeRunMismatch            = "run_mismatch"
 	codeApprovalNotPending     = "approval_not_pending"
+	codeRunNotInterruptible    = "run_not_interruptible"
 	codeBrokerClosed           = "broker_closed"
 	codeInternal               = "internal_error"
 )
@@ -47,19 +48,21 @@ var errorCodes = []struct {
 	{broker.ErrNoActiveRun, http.StatusConflict, codeNoActiveRun},
 	{broker.ErrRunMismatch, http.StatusConflict, codeRunMismatch},
 	{broker.ErrApprovalNotPending, http.StatusConflict, codeApprovalNotPending},
+	{broker.ErrRunNotInterruptible, http.StatusConflict, codeRunNotInterruptible},
 	{broker.ErrBrokerClosed, http.StatusServiceUnavailable, codeBrokerClosed},
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) error {
-	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(dst)
+	// Reading to EOF starts net/http's background read, which cancels r.Context() when the client goes away.
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	var tooLarge *http.MaxBytesError
 	switch {
-	case err == nil:
-		return nil
 	case errors.As(err, &tooLarge):
 		return errBodyTooLarge
-	default:
+	case err != nil || json.Unmarshal(raw, dst) != nil:
 		return errInvalidBody
+	default:
+		return nil
 	}
 }
 
@@ -74,8 +77,9 @@ func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, limit int64, dst
 	return errInvalidBody
 }
 
-func writeErr(w http.ResponseWriter, err error) {
-	if errors.Is(err, context.Canceled) {
+func writeErr(w http.ResponseWriter, r *http.Request, err error) {
+	// Only a request whose own client is gone stays silent; any other error must never fall back to an empty 200.
+	if errors.Is(r.Context().Err(), context.Canceled) {
 		return
 	}
 	status, code := http.StatusInternalServerError, codeInternal

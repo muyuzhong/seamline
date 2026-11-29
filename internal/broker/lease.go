@@ -14,16 +14,23 @@ func (b *Broker) Heartbeat(ctx context.Context, sessionID string, req model.Hear
 	if sessionID == "" || req.RunID == "" || req.LeaseTTLMs < 0 {
 		return model.Lease{}, ErrInvalidInput
 	}
-	var lease model.Lease
-	err := b.withActorLocked(ctx, sessionID, func(a *sessionActor) error {
-		meta, err := b.store.RenewLease(ctx, sessionID, req.RunID, b.leaseTTL(req.LeaseTTLMs))
-		if err != nil {
-			return err
-		}
-		a.meta, lease = meta, *meta.Lease
-		return nil
-	})
-	return lease, err
+	actor, err := b.acquireActor(ctx, sessionID)
+	if err != nil {
+		return model.Lease{}, err
+	}
+	defer actor.unpin()
+
+	actor.mu.Lock()
+	defer actor.mu.Unlock()
+	if err := b.checkOpen(ctx); err != nil {
+		return model.Lease{}, err
+	}
+	meta, err := b.store.RenewLease(ctx, sessionID, req.RunID, b.leaseTTL(req.LeaseTTLMs))
+	if err != nil {
+		return model.Lease{}, err
+	}
+	actor.meta = meta
+	return *meta.Lease, nil
 }
 
 func (b *Broker) leaseTTL(requestedMs int64) time.Duration {
