@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"sync"
@@ -99,7 +98,15 @@ func (m *MemoryStorage) Stream(ctx context.Context, sessionID string) (model.Ses
 	return s.meta(sessionID), true, nil
 }
 
-func (m *MemoryStorage) Append(ctx context.Context, sessionID, eventType string, payload json.RawMessage) (model.Event, model.SessionMeta, error) {
+func (m *MemoryStorage) Append(ctx context.Context, sessionID string, e model.Entry) (model.Event, model.SessionMeta, error) {
+	return m.write(ctx, sessionID, e, (*stream).append)
+}
+
+func (m *MemoryStorage) AppendCommand(ctx context.Context, sessionID string, e model.Entry) (model.Event, model.SessionMeta, error) {
+	return m.write(ctx, sessionID, e, (*stream).appendCommand)
+}
+
+func (m *MemoryStorage) write(ctx context.Context, sessionID string, e model.Entry, apply func(*stream, model.Entry, time.Time) (model.Event, error)) (model.Event, model.SessionMeta, error) {
 	if err := checkArgs(ctx, sessionID); err != nil {
 		return model.Event{}, model.SessionMeta{}, err
 	}
@@ -110,7 +117,7 @@ func (m *MemoryStorage) Append(ctx context.Context, sessionID, eventType string,
 	if !ok {
 		return model.Event{}, model.SessionMeta{}, ErrStreamNotFound
 	}
-	ev, err := s.append(eventType, payload, m.clock())
+	ev, err := apply(s, e, m.clock())
 	if err != nil {
 		return model.Event{}, model.SessionMeta{}, err
 	}
@@ -118,6 +125,14 @@ func (m *MemoryStorage) Append(ctx context.Context, sessionID, eventType string,
 }
 
 func (m *MemoryStorage) ReadAfter(ctx context.Context, sessionID string, afterSeq uint64) ([]model.Event, model.SessionMeta, error) {
+	return m.read(ctx, sessionID, afterSeq, func(s *stream) *orderedLog { return &s.events })
+}
+
+func (m *MemoryStorage) ReadCommandsAfter(ctx context.Context, sessionID string, afterSeq uint64) ([]model.Event, model.SessionMeta, error) {
+	return m.read(ctx, sessionID, afterSeq, func(s *stream) *orderedLog { return &s.commands })
+}
+
+func (m *MemoryStorage) read(ctx context.Context, sessionID string, afterSeq uint64, log func(*stream) *orderedLog) ([]model.Event, model.SessionMeta, error) {
 	if err := checkArgs(ctx, sessionID); err != nil {
 		return nil, model.SessionMeta{}, err
 	}
@@ -128,7 +143,7 @@ func (m *MemoryStorage) ReadAfter(ctx context.Context, sessionID string, afterSe
 	if !ok {
 		return nil, model.SessionMeta{}, ErrStreamNotFound
 	}
-	return s.after(afterSeq), s.meta(sessionID), nil
+	return log(s).after(afterSeq), s.meta(sessionID), nil
 }
 
 func (m *MemoryStorage) Touch(ctx context.Context, sessionIDs ...string) error {

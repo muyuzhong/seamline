@@ -20,6 +20,9 @@ const (
 	TypeRunFinished    = "run_finished"
 	TypeRunFailed      = "run_failed"
 	TypeRunInterrupted = "run_interrupted"
+
+	TypeCancel = "cancel"
+	TypeSteer  = "steer"
 )
 
 func TerminalState(eventType string) (SessionState, bool) {
@@ -35,10 +38,17 @@ func TerminalState(eventType string) (SessionState, bool) {
 	}
 }
 
+type Entry struct {
+	Type    string
+	RunID   string
+	Payload json.RawMessage
+}
+
 type Event struct {
 	Seq       uint64          `json:"seq"`
 	Epoch     string          `json:"epoch"`
 	Type      string          `json:"type"`
+	RunID     string          `json:"run_id,omitempty"`
 	Payload   json.RawMessage `json:"payload,omitempty"`
 	CreatedAt time.Time       `json:"created_at"`
 }
@@ -49,6 +59,7 @@ func (e Event) Cursor() Cursor {
 
 type PublishRequest struct {
 	Type           string          `json:"type"`
+	RunID          string          `json:"run_id,omitempty"`
 	Payload        json.RawMessage `json:"payload,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 }
@@ -93,14 +104,17 @@ type Delivery struct {
 }
 
 type SessionMeta struct {
-	SessionID         string       `json:"session_id"`
-	Epoch             string       `json:"epoch"`
-	State             SessionState `json:"state"`
-	EarliestSeq       uint64       `json:"earliest_seq"`
-	LatestSeq         uint64       `json:"latest_seq"`
-	ActiveRunStartSeq uint64       `json:"active_run_start_seq"`
-	CreatedAt         time.Time    `json:"created_at"`
-	UpdatedAt         time.Time    `json:"updated_at"`
+	SessionID          string       `json:"session_id"`
+	Epoch              string       `json:"epoch"`
+	State              SessionState `json:"state"`
+	EarliestSeq        uint64       `json:"earliest_seq"`
+	LatestSeq          uint64       `json:"latest_seq"`
+	ActiveRunStartSeq  uint64       `json:"active_run_start_seq"`
+	ActiveRunID        string       `json:"active_run_id,omitempty"`
+	CommandEarliestSeq uint64       `json:"command_earliest_seq"`
+	CommandLatestSeq   uint64       `json:"command_latest_seq"`
+	CreatedAt          time.Time    `json:"created_at"`
+	UpdatedAt          time.Time    `json:"updated_at"`
 }
 
 type SessionSnapshot struct {

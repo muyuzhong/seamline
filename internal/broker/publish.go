@@ -64,7 +64,19 @@ func (b *Broker) validatePublishRequest(sessionID string, req model.PublishReque
 	return nil
 }
 
+func entryOf(req model.PublishRequest) model.Entry {
+	return model.Entry{Type: req.Type, RunID: req.RunID, Payload: payloadOrNil(req.Payload)}
+}
+
 func (b *Broker) Publish(ctx context.Context, sessionID string, req model.PublishRequest) (model.PublishResult, error) {
+	return b.publish(ctx, sessionID, req, eventFeed)
+}
+
+func (b *Broker) Submit(ctx context.Context, sessionID string, req model.PublishRequest) (model.PublishResult, error) {
+	return b.publish(ctx, sessionID, req, commandFeed)
+}
+
+func (b *Broker) publish(ctx context.Context, sessionID string, req model.PublishRequest, pick feedOf) (model.PublishResult, error) {
 	if err := b.checkOpen(ctx); err != nil {
 		return model.PublishResult{}, err
 	}
@@ -82,18 +94,18 @@ func (b *Broker) Publish(ctx context.Context, sessionID string, req model.Publis
 	if err := b.checkOpen(ctx); err != nil {
 		return model.PublishResult{}, err
 	}
-	return actor.publishLocked(ctx, req, time.Now())
+	return actor.publishLocked(ctx, pick(actor), req, time.Now())
 }
 
-func (a *sessionActor) publishLocked(ctx context.Context, req model.PublishRequest, now time.Time) (model.PublishResult, error) {
+func (a *sessionActor) publishLocked(ctx context.Context, f *feed, req model.PublishRequest, now time.Time) (model.PublishResult, error) {
 	a.touch()
-	if seq, ok := a.idem.lookup(req.IdempotencyKey, now); ok {
+	if seq, ok := f.idem.lookup(req.IdempotencyKey, now); ok {
 		return model.PublishResult{Epoch: a.epoch, Seq: seq, Deduplicated: true}, nil
 	}
-	ev, err := a.appendLocked(ctx, req.Type, payloadOrNil(req.Payload))
+	ev, err := a.commitLocked(ctx, f, entryOf(req))
 	if err != nil {
 		return model.PublishResult{}, err
 	}
-	a.idem.remember(req.IdempotencyKey, ev.Seq, now)
+	f.idem.remember(req.IdempotencyKey, ev.Seq, now)
 	return model.PublishResult{Epoch: ev.Epoch, Seq: ev.Seq}, nil
 }

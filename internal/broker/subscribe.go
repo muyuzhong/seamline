@@ -58,6 +58,14 @@ func (s *subscriber) Err() error {
 }
 
 func (b *Broker) Subscribe(ctx context.Context, sessionID string, after model.Cursor) (*Subscription, error) {
+	return b.subscribe(ctx, sessionID, after, eventFeed)
+}
+
+func (b *Broker) SubscribeCommands(ctx context.Context, sessionID string, after model.Cursor) (*Subscription, error) {
+	return b.subscribe(ctx, sessionID, after, commandFeed)
+}
+
+func (b *Broker) subscribe(ctx context.Context, sessionID string, after model.Cursor, pick feedOf) (*Subscription, error) {
 	if err := b.checkOpen(ctx); err != nil {
 		return nil, err
 	}
@@ -73,13 +81,13 @@ func (b *Broker) Subscribe(ctx context.Context, sessionID string, after model.Cu
 	if err := b.reserveSubSlot(); err != nil {
 		return nil, err
 	}
-	sub := newSubscriber(b.cfg.SubscriberBufferSize)
-	snap, err := b.attach(ctx, actor, sub)
+	sub, f := newSubscriber(b.cfg.SubscriberBufferSize), pick(actor)
+	snap, err := b.attach(ctx, actor, f, sub)
 	if err != nil {
 		b.subWg.Done()
 		return nil, err
 	}
-	go b.pump(ctx, actor, sub, after, snap)
+	go b.pump(ctx, actor, f, sub, after, snap)
 	return &Subscription{Epoch: snap.head.Epoch, Events: sub.out, Cancel: sub.cancel, Err: sub.Err}, nil
 }
 
@@ -93,22 +101,22 @@ func (b *Broker) reserveSubSlot() error {
 	return nil
 }
 
-func (b *Broker) attach(ctx context.Context, actor *sessionActor, sub *subscriber) (subSnapshot, error) {
+func (b *Broker) attach(ctx context.Context, actor *sessionActor, f *feed, sub *subscriber) (subSnapshot, error) {
 	actor.mu.Lock()
 	defer actor.mu.Unlock()
 	// Checked under actor.mu so Close, which drops subscribers under actor.mu, cannot miss this one.
 	if err := b.checkOpen(ctx); err != nil {
 		return subSnapshot{}, err
 	}
-	return actor.attachLocked(sub), nil
+	return actor.attachLocked(f, sub), nil
 }
 
-func (b *Broker) pump(ctx context.Context, actor *sessionActor, sub *subscriber, after model.Cursor, snap subSnapshot) {
+func (b *Broker) pump(ctx context.Context, actor *sessionActor, f *feed, sub *subscriber, after model.Cursor, snap subSnapshot) {
 	defer b.subWg.Done()
 	defer close(sub.out)
-	defer actor.detach(sub)
+	defer actor.detach(f, sub)
 
-	if sub.replay(ctx, actor, after, snap) {
+	if sub.replay(ctx, actor.sessionID, f, after, snap) {
 		sub.forward(ctx)
 	}
 }

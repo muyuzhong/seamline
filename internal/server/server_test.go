@@ -458,6 +458,54 @@ func TestErrorStatusMappingAndRESTEndpoints(t *testing.T) {
 	_ = doGet(t, api+"/s-err/stream", http.StatusBadRequest, map[string]string{"Last-Event-ID": "not-a-valid-cursor"})
 }
 
+func TestCommandEndpointsAndResumableCommandStream(t *testing.T) {
+	_, srv := newTestEnv(t, "epcmd", broker.Config{}, server.Config{KeepaliveInterval: 5 * time.Second})
+	base := srv.URL + "/v1/sessions/ctl"
+
+	conflicts := []struct {
+		path, body, code string
+	}{
+		{"/commands", `{"type":"cancel"}`, "no_active_run"},
+		{"/events", `{"type":"run_started","run_id":"run_a"}`, ""},
+		{"/events", `{"type":"run_started","run_id":"run_b"}`, "active_run_exists"},
+		{"/events", `{"type":"assistant_delta","run_id":"run_b"}`, "run_mismatch"},
+		{"/commands", `{"type":"steer","run_id":"run_b"}`, "run_mismatch"},
+	}
+	for _, tc := range conflicts {
+		status := http.StatusConflict
+		if tc.code == "" {
+			status = http.StatusOK
+		}
+		if out := doPostRaw(t, base+tc.path, tc.body, status); out["code"] != tc.code {
+			t.Fatalf("POST %s %s: code %q, want %q", tc.path, tc.body, out["code"], tc.code)
+		}
+	}
+	if out := doPostRaw(t, base+"/commands", `{"payload":{}}`, http.StatusBadRequest); out["code"] != "invalid_request" {
+		t.Fatalf("a command without type: %v", out)
+	}
+	doPostRaw(t, base+"/commands", `{"type":"steer","payload":{"text":"focus"}}`, http.StatusOK)
+	doPostRaw(t, base+"/commands", `{"type":"cancel","run_id":"run_a"}`, http.StatusOK)
+
+	c1 := openSSEStream(t, base+"/commands/stream", nil)
+	if f := c1.nextFrame(t, 2*time.Second); !strings.Contains(f.Comment, "connected epoch=epcmd") {
+		t.Fatalf("expected connected comment, got %+v", f)
+	}
+	if f, cmd := c1.nextEvent(t, 2*time.Second); f.ID != "epcmd:1" || cmd.Type != model.TypeSteer || cmd.RunID != "run_a" {
+		t.Fatalf("first command frame: %+v / %+v", f, cmd)
+	}
+	c1.Close()
+
+	c2 := openSSEStream(t, base+"/commands/stream", map[string]string{"Last-Event-ID": "epcmd:1"})
+	if f, cmd := c2.nextEvent(t, 2*time.Second); f.ID != "epcmd:2" || cmd.Type != model.TypeCancel {
+		t.Fatalf("resumed command frame: %+v / %+v", f, cmd)
+	}
+	var snap model.SessionSnapshot
+	doGetJSON(t, base, http.StatusOK, &snap)
+	if snap.Meta.ActiveRunID != "run_a" || snap.Meta.LatestSeq != 1 || snap.Meta.CommandLatestSeq != 2 {
+		t.Fatalf("session meta: %+v", snap.Meta)
+	}
+}
+
 type stallResponseWriter struct {
 	header      http.Header
 	status      int

@@ -32,7 +32,7 @@ func resetReason(after, head model.Cursor, earliest uint64) string {
 	}
 }
 
-func resetDelivery(reason string, after model.Cursor, snap subSnapshot, meta model.SessionMeta) model.Delivery {
+func resetDelivery(reason string, after model.Cursor, snap subSnapshot, earliest uint64) model.Delivery {
 	return model.Delivery{
 		Kind: model.DeliveryCursorReset,
 		Reset: &model.CursorReset{
@@ -40,19 +40,19 @@ func resetDelivery(reason string, after model.Cursor, snap subSnapshot, meta mod
 			RequestedEpoch:    after.Epoch,
 			RequestedSeq:      after.Seq,
 			CurrentEpoch:      snap.head.Epoch,
-			EarliestSeq:       min(meta.EarliestSeq, snap.head.Seq+1),
+			EarliestSeq:       min(earliest, snap.head.Seq+1),
 			LatestSeq:         snap.head.Seq,
 			ActiveRunStartSeq: snap.runStart,
 		},
 	}
 }
 
-func (s *subscriber) replay(ctx context.Context, actor *sessionActor, after model.Cursor, snap subSnapshot) bool {
+func (s *subscriber) replay(ctx context.Context, sessionID string, f *feed, after model.Cursor, snap subSnapshot) bool {
 	if caughtUp(after, snap.head) {
 		return true
 	}
 	from := readFrom(after, snap.head)
-	events, meta, err := actor.store.ReadAfter(ctx, actor.sessionID, from)
+	events, meta, err := f.read(ctx, sessionID, from)
 	if err != nil {
 		s.fail(err)
 		return false
@@ -61,10 +61,11 @@ func (s *subscriber) replay(ctx context.Context, actor *sessionActor, after mode
 		s.fail(ErrInsufficientState)
 		return false
 	}
-	if reason := resetReason(after, snap.head, meta.EarliestSeq); reason != "" && !s.send(ctx, resetDelivery(reason, after, snap, meta)) {
+	earliest := f.earliest(meta)
+	if reason := resetReason(after, snap.head, earliest); reason != "" && !s.send(ctx, resetDelivery(reason, after, snap, earliest)) {
 		return false
 	}
-	return s.replayEvents(ctx, events, max(from+1, meta.EarliestSeq), snap.head.Seq)
+	return s.replayEvents(ctx, events, max(from+1, earliest), snap.head.Seq)
 }
 
 func (s *subscriber) replayEvents(ctx context.Context, events []model.Event, want, last uint64) bool {

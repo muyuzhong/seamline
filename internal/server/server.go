@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -19,6 +20,10 @@ const (
 type Config struct {
 	KeepaliveInterval time.Duration
 }
+
+type publishFunc func(ctx context.Context, sessionID string, req model.PublishRequest) (model.PublishResult, error)
+
+type subscribeFunc func(ctx context.Context, sessionID string, after model.Cursor) (*broker.Subscription, error)
 
 type handler struct {
 	broker         *broker.Broker
@@ -41,8 +46,10 @@ func NewHandler(b *broker.Broker, cfg Config) http.Handler {
 	mux.HandleFunc("POST /v1/sessions", h.handleCreateSession)
 	mux.HandleFunc("GET /v1/sessions", h.handleListSessions)
 	mux.HandleFunc("GET /v1/sessions/{id}", h.handleInspectSession)
-	mux.HandleFunc("POST /v1/sessions/{id}/events", h.handlePublishEvent)
-	mux.HandleFunc("GET /v1/sessions/{id}/stream", h.handleStream)
+	mux.HandleFunc("POST /v1/sessions/{id}/events", h.publishWith(b.Publish))
+	mux.HandleFunc("GET /v1/sessions/{id}/stream", h.streamWith(b.Subscribe))
+	mux.HandleFunc("POST /v1/sessions/{id}/commands", h.publishWith(b.Submit))
+	mux.HandleFunc("GET /v1/sessions/{id}/commands/stream", h.streamWith(b.SubscribeCommands))
 	return withCORS(mux)
 }
 
@@ -103,40 +110,44 @@ func (h *handler) handleInspectSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snap)
 }
 
-func (h *handler) handlePublishEvent(w http.ResponseWriter, r *http.Request) {
-	var req model.PublishRequest
-	if err := decodeJSON(w, r, h.maxPublishBody, &req); err != nil {
-		writeErr(w, err)
-		return
+func (h *handler) publishWith(publish publishFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req model.PublishRequest
+		if err := decodeJSON(w, r, h.maxPublishBody, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		res, err := publish(r.Context(), r.PathValue("id"), req)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	}
-	res, err := h.broker.Publish(r.Context(), r.PathValue("id"), req)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
 }
 
-func (h *handler) handleStream(w http.ResponseWriter, r *http.Request) {
-	sse, err := newSSEWriter(w)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	after, err := streamCursor(r)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	sub, err := h.broker.Subscribe(r.Context(), r.PathValue("id"), after)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	defer sub.Cancel()
+func (h *handler) streamWith(subscribe subscribeFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sse, err := newSSEWriter(w)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		after, err := streamCursor(r)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		sub, err := subscribe(r.Context(), r.PathValue("id"), after)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		defer sub.Cancel()
 
-	if sse.open(sub.Epoch) == nil {
-		sse.stream(r.Context(), sub, h.keepalive)
+		if sse.open(sub.Epoch) == nil {
+			sse.stream(r.Context(), sub, h.keepalive)
+		}
 	}
 }
 

@@ -53,7 +53,7 @@ func (a *sessionActor) sealIfIdleLocked(now time.Time, timeout time.Duration) {
 	if a.runStart == 0 || now.Sub(a.runActiveAt) < timeout {
 		return
 	}
-	_, _ = a.appendLocked(context.Background(), model.TypeRunFailed, idleTimeoutPayload)
+	_, _ = a.commitLocked(context.Background(), &a.events, model.Entry{Type: model.TypeRunFailed, Payload: idleTimeoutPayload})
 }
 
 func (b *Broker) evictIdleActors(now time.Time) []string {

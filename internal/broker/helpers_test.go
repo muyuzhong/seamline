@@ -142,7 +142,7 @@ type flakyStore struct {
 	releaseAppend chan struct{}
 }
 
-func (f *flakyStore) Append(ctx context.Context, id, eventType string, payload json.RawMessage) (model.Event, model.SessionMeta, error) {
+func (f *flakyStore) Append(ctx context.Context, id string, e model.Entry) (model.Event, model.SessionMeta, error) {
 	if f.slowSessionID != "" && id == f.slowSessionID {
 		select {
 		case f.enteredAppend <- struct{}{}:
@@ -153,5 +153,5 @@ func (f *flakyStore) Append(ctx context.Context, id, eventType string, payload j
 	if f.failNextAppend.CompareAndSwap(true, false) {
 		return model.Event{}, model.SessionMeta{}, errInjectedStorage
 	}
-	return f.MemoryStorage.Append(ctx, id, eventType, payload)
+	return f.MemoryStorage.Append(ctx, id, e)
 }

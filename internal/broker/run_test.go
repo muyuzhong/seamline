@@ -2,12 +2,70 @@ package broker
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/muyuzhong/seamline/internal/hotwindow"
 	"github.com/muyuzhong/seamline/internal/model"
 )
+
+func TestConcurrentRunStartedAdmitsOneRun(t *testing.T) {
+	b := New(hotwindow.NewMemoryStorage(), Config{})
+	closeBroker(t, b)
+	const sid, workers = "guard", 8
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := ev(model.TypeRunStarted, "")
+			req.RunID = fmt.Sprintf("run_%d", i)
+			_, err := b.Publish(context.Background(), sid, req)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	admitted := 0
+	for err := range errs {
+		switch {
+		case err == nil:
+			admitted++
+		case !errors.Is(err, ErrActiveRunExists):
+			t.Fatalf("a concurrent run_started must be rejected with ErrActiveRunExists, got %v", err)
+		}
+	}
+	if meta := mustInspect(t, b, sid); admitted != 1 || meta.LatestSeq != 1 || meta.ActiveRunID == "" {
+		t.Fatalf("exactly one run must start: admitted=%d meta=%+v", admitted, meta)
+	}
+}
+
+func TestRunStartedRetryIsDeduplicatedAndStaleRunIsFenced(t *testing.T) {
+	ctx := context.Background()
+	b := New(hotwindow.NewMemoryStorage(), Config{})
+	closeBroker(t, b)
+	const sid = "retry"
+
+	start := ev(model.TypeRunStarted, "")
+	start.RunID, start.IdempotencyKey = "run_a", "run_a:1"
+	first := mustPublish(t, b, sid, start)
+	if retry := mustPublish(t, b, sid, start); !retry.Deduplicated || retry.Seq != first.Seq {
+		t.Fatalf("a retried run_started must be deduplicated, not rejected: first=%+v retry=%+v", first, retry)
+	}
+	stale := ev(model.TypeRunFinished, "")
+	stale.RunID = "run_old"
+	if _, err := b.Publish(ctx, sid, stale); !errors.Is(err, ErrRunMismatch) {
+		t.Fatalf("a stale worker must not end the active run, got %v", err)
+	}
+	if meta := mustInspect(t, b, sid); meta.State != model.StateRunning || meta.ActiveRunID != "run_a" || meta.LatestSeq != 1 {
+		t.Fatalf("fenced publishes must leave the run untouched: %+v", meta)
+	}
+}
 
 func TestActorWithActiveRunIsNotEvicted(t *testing.T) {
 	b := New(hotwindow.NewMemoryStorage(), Config{IdleSessionTTL: 20 * time.Millisecond, SweepInterval: 5 * time.Millisecond})
