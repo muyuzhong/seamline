@@ -1,50 +1,178 @@
 # Seamline
 
-**Resumable AI Stream Broker in Pure Go — one event cursor, a pinned active run, plain SSE**  
-**面向 AI Agent 的可恢复流式代理：纯事件游标 · 活跃轮锁定 · 标准 SSE（零外部依赖 · Go 标准库实现）**
+**Resumable AI Stream Broker in Pure Go — monotonic event cursors, pinned active runs, and a stateful worker control plane over plain SSE.**
+
+English | [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/muyuzhong/seamline/actions/workflows/ci.yml/badge.svg)](https://github.com/muyuzhong/seamline/actions/workflows/ci.yml)
 [![Go 1.23+](https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-stdlib%20only-2ea44f)](go.mod)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 
 ---
 
-## Why Seamline? / 为什么需要 Seamline？
+## Why Seamline?
 
-Streaming an AI agent's output over Server-Sent Events breaks the moment the user hits **F5**, switches networks or opens a second tab: the half-finished answer is gone, and the application database only stores a turn after it finished.
+Streaming an AI agent over Server-Sent Events breaks the moment a user hits **F5**, switches networks, or opens a second tab: the in-flight response vanishes because your primary database only persists a turn after it completes.
 
-**Seamline** keeps a short, resumable hot window for every session:
-- **One cursor for every event:** text deltas, half-finished tool-call JSON, status events — every published event is payload-opaque and gets the next `<epoch>:<seq>`. Every SSE frame carries `id: <epoch>:<seq>`, so a reconnect with `Last-Event-ID` (or `?after_seq=`) continues exactly at the next event.
-- **The active run is pinned:** between `run_started` and `run_finished` nothing of the run is evicted, so a page load in the middle of a long answer replays the whole run — the part that is not in your database yet.
-- **Explicit gaps:** a cursor from an older epoch, one that fell out of the window, or one ahead of the stream receives a `cursor_reset` first; nothing is skipped silently.
-- **Production guards:** byte quotas per event, per active run and per history, idle runs sealed with `run_failed`, `idempotency_key` deduplication for retries.
-- **Worker control plane:** one run per session, chosen per `run_started` by `run_policy`: `reject` (default, `409 active_run_exists`), `interrupt` (atomically ends the active run with `run_interrupted {"reason":"preempted"}` and starts the new one) or `enqueue` (the call waits in a FIFO queue and starts right after the active run ends); optional `run_id` fencing so a stale worker can never write into or end a newer run, and a resumable command stream that delivers `cancel` / `steer` (or any custom command) to the worker of the active run.
-- **Human-in-the-loop & worker leases:** `approval_requested` opens one gate per `interrupt_id` (the session reads `waiting_approval`); the first `approval_resolved` for it wins, a second tab gets `409 approval_not_pending`. A worker that heartbeats holds a lease: it may wait for a human as long as it beats, and a crashed one is sealed within the lease TTL with `run_failed {"reason":"worker_lost"}`.
+**Seamline** is a zero-dependency, single-binary hot recovery window and control plane that sits between AI workers and clients:
 
-> **一句话总结：** 每个事件进入会话就拿到单调递增的游标 `<epoch>:<seq>`，每帧 SSE 都带 `id:`；从 `run_started` 到终态事件之间的活跃轮绝不被淘汰，所以中途刷新也能补齐主库里还没有的半截内容；游标无法续接时显式发 `cursor_reset`，绝不静默丢帧。同一会话同时只允许一轮运行，`run_policy` 决定新轮如何对待当前轮：默认 `reject` 拒绝，`interrupt` 在同一次提交中顶替当前轮，`enqueue` 排队并在当前轮结束后立即开始；Worker 通过可续传的命令流接收 `cancel` / `steer` / `approval_resolved`；审批按 `interrupt_id` 原子放行，多端连点只放行第一次；持有心跳租约的 Worker 可以无限等待人工审批，失联后在租约到期时被封存为 `worker_lost`。
+- **One cursor for every event (`<epoch>:<seq>`):** Payloads are opaque `json.RawMessage` bytes (text deltas, partial tool-call JSON, reasoning chunks, status events). Every SSE frame carries `id: <epoch>:<seq>`, so reconnecting with `Last-Event-ID` or `?after_seq=` resumes at the exact next event with zero duplicate replay.
+- **Pinned active runs:** Everything between `run_started` and its terminal event (`run_finished`, `run_failed`, `run_interrupted`) is exempt from `HistoryTTL` and `MaxHistoryBytes` eviction. Mid-run reloads always replay the full uncommitted run.
+- **Explicit gap protocol (`cursor_reset`):** Cursors from a previous epoch, evicted history, or beyond the stream head receive an explicit `event: cursor_reset` first frame, followed by the retained window and live stream on the same connection — never silent data loss.
+- **Stateful run control plane:** Enforces one active run per session (`run_policy`: `reject`, atomic `interrupt`, or FIFO `enqueue`), optional `run_id` fencing against stale workers, and a resumable command stream (`cancel`, `steer`, or custom commands).
+- **Atomic human-in-the-loop approvals & worker leases:** Parallel `approval_requested` gates keyed by `interrupt_id` resolve via atomic CAS (`409 approval_not_pending` on duplicate clicks from another tab). Heartbeating workers hold a lease (`POST /heartbeat`) so they can wait indefinitely for humans while crashed workers are sealed promptly as `worker_lost`.
+- **Production guards out of the box:** Three-tier byte quotas (`MaxEventBytes`, `MaxActiveRunBytes`, `MaxHistoryBytes`), `idempotency_key` retry deduplication, non-blocking slow-consumer eviction, and automatic idle-run sealing.
 
 ---
 
-## Architecture / 系统架构
+## Architecture
 
 ```text
-  AI Worker / Agent                  Seamline (per-session actor + hot window)                   Browser / Mobile / Services
- ┌────────────────────┐            ┌────────────────────────────────────────────────┐          ┌─────────────────────────────┐
- │ POST /events       │            │ seq 1  user_message           history          │          │ EventSource / any SSE client│
- │  run_started       ├───────────►│ seq 2  run_started   ◄── active_run_start_seq  ├─────────►│ id: 9f8e7d6c5b4a:57         │
- │  assistant_delta   │  {epoch,   │ seq 3  assistant_delta        pinned           │  every   │ data: {"seq":57,…}          │
- │  tool_call_delta   │   seq}     │ …                             (never evicted)  │  event   │                             │
- │  run_finished      │            │ seq 57 assistant_delta                         │          │ F5 / reconnect:             │
- └────────────────────┘            └────────────────────────────────────────────────┘          │ Last-Event-ID → seq 58 …    │
-        ▲                                                                                      └──────────────┬──────────────┘
-        │ GET /commands/stream     ┌────────────────────────────────────────────────┐   POST /commands        │
-        └──────────────────────────┤ cmd 1  steer    cmd 2  cancel   (active run)   │◄────────────────────────┘
-          id: 9f8e7d6c5b4a:2       └────────────────────────────────────────────────┘   {"type":"cancel"}
+  AI Worker / Agent                 Seamline (per-session actor + hot window)                   Browser / Mobile / SDK
+ ┌────────────────────┐           ┌────────────────────────────────────────────────┐          ┌──────────────────────────────┐
+ │ POST /events       │           │ seq 1  user_message           history          │          │ EventSource / any SSE client │
+ │  run_started       ├──────────►│ seq 2  run_started   ◄── active_run_start_seq  ├─────────►│ id: 9f8e7d6c5b4a:57          │
+ │  assistant_delta   │  {epoch,  │ seq 3  assistant_delta        pinned           │  every   │ data: {"seq":57,…}           │
+ │  tool_call_delta   │   seq}    │ …                             (never evicted)  │  event   │                              │
+ │  run_finished      │           │ seq 57 assistant_delta                         │          │ F5 / reconnect:              │
+ └────────────────────┘           └────────────────────────────────────────────────┘          │ Last-Event-ID → seq 58 …     │
+        ▲                                                                                     └──────────────┬───────────────┘
+        │ GET /commands/stream    ┌────────────────────────────────────────────────┐   POST /commands        │
+        └─────────────────────────┤ cmd 1  steer    cmd 2  cancel   (active run)   │◄────────────────────────┘
+          id: 9f8e7d6c5b4a:2      └────────────────────────────────────────────────┘   {"type":"cancel"}
 ```
+
+### Hot-Window Retention Zones
+
+```text
+ evicted history │ evictable history (HistoryTTL & MaxHistoryBytes) │ latest finished run (TTL from end) │ active run (pinned) + commands
+─────────────────┴──────────────────────────────────────────────────┴────────────────────────────────────┴───────────────────────────────► seq
+ 1 .. earliest-1   earliest_seq                                                                            active_run_start_seq .. latest
+```
+
+- **Not a permanent database:** Seamline owns the short hot window; long-term history belongs in your application DB or client storage, aligned atomically via the final `seamline_cursor` (`<epoch>:<seq>`) returned by `run_finished`.
+- **Per-session epochs:** Retention trims old events without resetting `epoch` or `seq`. Only `MetaTTL` inactivity drops a stream and rotates its epoch.
 
 ---
 
-## SSE Wire Protocol / 传输协议
+## Quickstart
+
+Requires **Go 1.23+** (standard library only).
+
+### 1. Start the server
+
+```bash
+go run ./cmd/seamline --addr :8080    # or: make run
+```
+
+### 2. Stream & simulate an agent run
+
+Open an SSE subscriber in one terminal (try `Ctrl+C` mid-run and reconnect with `-H 'Last-Event-ID: <epoch>:<seq>'`):
+
+```bash
+curl -N http://localhost:8080/v1/sessions/demo-1/stream
+```
+
+Publish a simulated run with parallel tool calls from a second terminal:
+
+```bash
+go run ./cmd/simworker --server http://localhost:8080 --session demo-1 --delay 30ms --tools 2
+```
+
+`simworker` publishes `run_started`, `user_message`, interleaved `assistant_delta` / `tool_call_delta` events, and `run_finished` — all fenced by its `run_id`, with per-event `idempotency_key` retries, background heartbeats, and command-stream subscription.
+
+### 3. Try steering, cancellation, approvals, and run policies
+
+<details>
+<summary><strong>Steer &amp; cancel a live run</strong></summary>
+
+Start a slower worker (`--delay 300ms`), then steer or cancel it from another terminal:
+
+```bash
+go run ./cmd/simworker --session demo-1 --delay 300ms --tools 2
+
+curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands \
+  -H 'Content-Type: application/json' -d '{"type":"steer","payload":{"text":"Focus on Redis"}}'
+
+curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands \
+  -H 'Content-Type: application/json' -d '{"type":"cancel","payload":{"reason":"user"}}'
+```
+
+`steer` injects a `user_message` at the next round boundary; `cancel` stops the worker and commits `run_interrupted {"reason":"cancelled"}`.
+
+</details>
+
+<details>
+<summary><strong>Parallel human-in-the-loop approvals &amp; worker crash sealing</strong></summary>
+
+With `--approval`, `simworker` opens one gate per tool call and heartbeats until every gate is resolved:
+
+```bash
+go run ./cmd/simworker --session demo-1 --tools 2 --approval
+
+# Inspect pending gates ("state":"waiting_approval","pending_interrupt_ids":["call_1","call_2"])
+curl -s http://localhost:8080/v1/sessions/demo-1
+
+# First click wins; a second tab with a new idempotency_key gets 409 approval_not_pending
+curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands -H 'Content-Type: application/json' \
+  -d '{"type":"approval_resolved","interrupt_id":"call_1","payload":{"decision":"approve"},"idempotency_key":"tab-a-1"}'
+curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands -H 'Content-Type: application/json' \
+  -d '{"type":"approval_resolved","interrupt_id":"call_1","payload":{"decision":"deny"},"idempotency_key":"tab-b-1"}'
+
+# Resolve remaining gate so the worker emits tool_result events and finishes
+curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands -H 'Content-Type: application/json' \
+  -d '{"type":"approval_resolved","interrupt_id":"call_2","payload":{"decision":"deny"},"idempotency_key":"tab-a-2"}'
+```
+
+If the worker is killed (`kill -9`), heartbeats stop and Seamline seals the run with `run_failed {"reason":"worker_lost"}` once the lease expires.
+
+</details>
+
+<details>
+<summary><strong>Concurrent run policies (<code>reject</code>, <code>enqueue</code>, <code>interrupt</code>)</strong></summary>
+
+```bash
+go run ./cmd/simworker --session demo-2 --run-id run_a --delay 300ms &
+go run ./cmd/simworker --session demo-2 --run-id run_b                         # 409 active_run_exists
+go run ./cmd/simworker --session demo-2 --run-id run_b --run-policy enqueue    # waits in FIFO queue, starts right after run_a
+go run ./cmd/simworker --session demo-2 --run-id run_c --run-policy interrupt  # atomically preempts run_a (reason: preempted)
+```
+
+A preempted worker receives `409 run_mismatch` on its next publish or heartbeat and stops without emitting a terminal event.
+
+</details>
+
+<details>
+<summary><strong>Raw HTTP API with <code>curl</code></strong></summary>
+
+```bash
+curl -s http://localhost:8080/healthz
+
+# Start a fenced run and publish an idempotent delta
+curl -s -X POST http://localhost:8080/v1/sessions/chat-42/events \
+  -H 'Content-Type: application/json' -d '{"type":"run_started","run_id":"run-1"}'
+curl -s -X POST http://localhost:8080/v1/sessions/chat-42/events \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"assistant_delta","run_id":"run-1","payload":{"text":"Hello "},"idempotency_key":"run-1:1"}'
+
+# Send a command to the active run & inspect the command stream
+curl -s -X POST http://localhost:8080/v1/sessions/chat-42/commands \
+  -H 'Content-Type: application/json' -d '{"type":"steer","payload":{"text":"Shorter, please"},"idempotency_key":"ui-1"}'
+curl -N --max-time 2 http://localhost:8080/v1/sessions/chat-42/commands/stream
+
+# Finish the run, inspect session metadata, and resume after a cursor
+curl -s -X POST http://localhost:8080/v1/sessions/chat-42/events \
+  -H 'Content-Type: application/json' -d '{"type":"run_finished","run_id":"run-1"}'
+curl -s http://localhost:8080/v1/sessions/chat-42
+curl -N -H 'Last-Event-ID: <epoch>:2' http://localhost:8080/v1/sessions/chat-42/stream
+```
+
+</details>
+
+---
+
+## SSE Wire Protocol
 
 ```text
 : connected epoch=9f8e7d6c5b4a
@@ -62,152 +190,85 @@ event: stream_error
 data: {"error":"slow_subscriber"}
 ```
 
-- Business events have **no `event:` line** (`EventSource` delivers them as `message`) and always carry `id: <epoch>:<seq>`.
-- `cursor_reset` (first frame only) and `stream_error` carry no `id:`. Control frames are never named `error`, which would collide with `EventSource`'s network error event.
-- Every event of a run carries the run's `run_id` (stamped by Seamline; absent outside runs and for runs started without one). `interrupt_id` is carried on events and commands that name one.
-- `GET /v1/sessions/{id}/commands/stream` speaks the same protocol for commands; command cursors share the session epoch but have their own seq.
-- The epoch belongs to the session stream; `/healthz` reports the process `instance_id`.
+- **Business event frames** always carry `id: <epoch>:<seq>` and **no `event:` line** (`EventSource` delivers them as `message`), preventing producer event types from colliding with control frames.
+- **Control frames** (`cursor_reset` as first frame only; `stream_error` before closing) carry **no `id:` line** and never use `event: error` (which collides with `EventSource`'s network error event).
+- **Cursor resolution:** `Last-Event-ID` header takes precedence over `?after_seq=<epoch>:<seq>`; omitting both replays the retained window without `cursor_reset`.
+- **Command stream:** `GET /v1/sessions/{id}/commands/stream` uses the exact same wire framing with the session's `epoch` and an independent command `seq`.
 
 ---
 
-## Quickstart / 快速上手
+## HTTP API Reference
 
-Requirements: **Go 1.23+** (standard library only).
+| Method & Path | Request / Query | Response & Notes |
+| :--- | :--- | :--- |
+| `GET /healthz` | — | `200` `{"status":"ok","instance_id":"..."}`. |
+| `POST /v1/sessions` | Optional `{"session_id":"..."}` | `201` `SessionMeta` (auto-generates ID when omitted). |
+| `GET /v1/sessions` | — | `200` list of `{meta, subscriber_count}` snapshots. |
+| `GET /v1/sessions/{id}` | — | `200` `{meta, subscriber_count}` or `404 not_found`. |
+| `POST /v1/sessions/{id}/events` | `{"type","run_id?","interrupt_id?","run_policy?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}`. `run_policy` (`run_started` only): `reject` (default), `interrupt`, or `enqueue` (`interrupt`/`enqueue` require `run_id`). `approval_requested` requires `interrupt_id`. |
+| `GET /v1/sessions/{id}/stream` | `Last-Event-ID` or `?after_seq=<epoch>:<seq>` | `200` `text/event-stream` resumable event feed. |
+| `POST /v1/sessions/{id}/commands` | `{"type","run_id?","interrupt_id?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}` (command seq). Requires an active run. `cancel` and `approval_resolved` are exempt from `MaxActiveRunBytes`. |
+| `GET /v1/sessions/{id}/commands/stream` | `Last-Event-ID` or `?after_seq=<epoch>:<seq>` | `200` `text/event-stream` of the active run's commands (cleared on run end while keeping command seq). |
+| `POST /v1/sessions/{id}/heartbeat` | `{"run_id","lease_ttl_ms?"}` | `200` `{"ttl_ms","expires_at"}`. No seq, no SSE frame; TTL defaults to `--lease-ttl` and caps at `--run-idle-timeout`. |
 
-### 1. Start the server
+### Error Responses
 
-```bash
-go run ./cmd/seamline --addr :8080    # or: make run
-```
+All errors return JSON `{"error":"...","code":"..."}`:
 
-### 2. Subscribe & stream a simulated run
+| HTTP Status | Error `code` | Meaning |
+| :---: | :--- | :--- |
+| `400` | `invalid_request` | Missing `type`/`run_id`/`interrupt_id`, invalid JSON or trailing data, unknown/misplaced `run_policy`, negative `lease_ttl_ms`, malformed cursor. |
+| `404` | `not_found` | Session does not exist (`GET /v1/sessions/{id}`). |
+| `409` | `active_run_exists` / `run_not_interruptible` / `no_active_run` / `run_mismatch` / `approval_not_pending` | Run guard, fencing, preemption of an unfenced run, or already-resolved approval gate. |
+| `413` | `event_too_large` / `active_run_quota_exceeded` | Payload/body over `--max-event-bytes` or active run over `--max-active-run-bytes`. |
+| `503` | `broker_closed` | Server is shutting down (including waiting `enqueue` calls). |
 
-Open an SSE stream in another terminal (try stopping it mid-run and reconnecting with `Last-Event-ID`):
+### Server CLI Flags (`cmd/seamline`)
 
-```bash
-curl -N http://localhost:8080/v1/sessions/demo-1/stream
-```
-
-Then publish a simulated run from the CLI worker:
-
-```bash
-go run ./cmd/simworker --server http://localhost:8080 --session demo-1 --delay 30ms --tools 2
-```
-
-It publishes `run_started`, `user_message`, interleaved `assistant_delta` / `tool_call_delta` events and `run_finished`, all fenced with its `run_id`, with an `idempotency_key` per event and retries on transport errors, and prints the final `seamline_cursor`. Meanwhile it follows `/commands/stream` (resuming with `Last-Event-ID`): a `steer` becomes a `user_message` at the next round of the same run, and a `cancel` ends the run with `run_interrupted {"reason":"cancelled"}`.
-
-Run it slower (`--delay 300ms`) and steer or cancel it from another terminal:
-
-```bash
-curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands \
-  -H 'Content-Type: application/json' -d '{"type":"steer","payload":{"text":"Focus on Redis"}}'
-curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands \
-  -H 'Content-Type: application/json' -d '{"type":"cancel","payload":{"reason":"user"}}'
-```
-
-The worker heartbeats `POST /heartbeat` every third of its lease TTL (`--lease-ttl`, default: the server's). With `--approval` it asks for one approval per tool call after streaming and waits, however long it takes, until each is resolved; it then publishes a `tool_result` per call and finishes:
-
-```bash
-go run ./cmd/simworker --session demo-1 --tools 2 --approval
-curl -s http://localhost:8080/v1/sessions/demo-1            # "state":"waiting_approval","pending_interrupt_ids":["call_1","call_2"]
-curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands -H 'Content-Type: application/json' \
-  -d '{"type":"approval_resolved","interrupt_id":"call_1","payload":{"decision":"approve"},"idempotency_key":"tab-a-1"}'
-curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands -H 'Content-Type: application/json' \
-  -d '{"type":"approval_resolved","interrupt_id":"call_1","payload":{"decision":"deny"},"idempotency_key":"tab-b-1"}'   # 409 approval_not_pending
-curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands -H 'Content-Type: application/json' \
-  -d '{"type":"approval_resolved","interrupt_id":"call_2","payload":{"decision":"deny"},"idempotency_key":"tab-a-2"}'
-```
-
-If the worker dies while it waits (for example `kill -9` on `bin/simworker`), its heartbeats stop and the run is sealed with `run_failed {"reason":"worker_lost"}` once the lease expires.
-
-Run policies decide what a second worker does while a run is active (each worker needs its own `--run-id`):
-
-```bash
-go run ./cmd/simworker --session demo-2 --run-id run_a --delay 300ms &
-go run ./cmd/simworker --session demo-2 --run-id run_b                         # 409 active_run_exists: "run fenced"
-go run ./cmd/simworker --session demo-2 --run-id run_b --run-policy enqueue    # waits, starts right after run_a ends
-go run ./cmd/simworker --session demo-2 --run-id run_c --run-policy interrupt  # run_a ends with run_interrupted {"reason":"preempted"}
-```
-
-A preempted worker learns at its next publish or heartbeat (`409 run_mismatch`) and stops without a terminal event.
-
-### 3. Use the API with `curl`
-
-```bash
-curl -s http://localhost:8080/healthz
-
-# Start a run, publish events, end the run (run_id is optional and fences stale workers)
-curl -s -X POST http://localhost:8080/v1/sessions/chat-42/events \
-  -H 'Content-Type: application/json' -d '{"type":"run_started","run_id":"run-1"}'
-curl -s -X POST http://localhost:8080/v1/sessions/chat-42/events \
-  -H 'Content-Type: application/json' \
-  -d '{"type":"assistant_delta","run_id":"run-1","payload":{"text":"Hello "},"idempotency_key":"run-1:1"}'
-
-# A second run while run-1 is active → 409 active_run_exists; a stale run_id → 409 run_mismatch
-curl -s -X POST http://localhost:8080/v1/sessions/chat-42/events \
-  -H 'Content-Type: application/json' -d '{"type":"run_started","run_id":"run-2"}'
-# … unless it asks to queue (the call returns once run-1 ends) or to preempt run-1
-#   -d '{"type":"run_started","run_id":"run-2","run_policy":"enqueue"}'
-#   -d '{"type":"run_started","run_id":"run-2","run_policy":"interrupt"}'
-
-# Commands for the worker of the active run (run_id optional), and the worker's resumable command stream
-curl -s -X POST http://localhost:8080/v1/sessions/chat-42/commands \
-  -H 'Content-Type: application/json' -d '{"type":"steer","payload":{"text":"Shorter, please"},"idempotency_key":"ui-1"}'
-curl -N --max-time 2 http://localhost:8080/v1/sessions/chat-42/commands/stream
-
-curl -s -X POST http://localhost:8080/v1/sessions/chat-42/events \
-  -H 'Content-Type: application/json' -d '{"type":"run_finished","run_id":"run-1"}'
-
-# Session state, window and active run
-curl -s http://localhost:8080/v1/sessions/chat-42
-
-# Resume after a cursor
-curl -N -H 'Last-Event-ID: <epoch>:2' http://localhost:8080/v1/sessions/chat-42/stream
-```
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--addr` | `:8080` | HTTP listen address |
+| `--sub-buffer` | `128` | Per-subscriber live delivery channel capacity |
+| `--idle-ttl` | `30m` | Evict idle in-memory session actors after this duration |
+| `--keepalive` | `15s` | SSE `: keepalive` comment interval |
+| `--max-event-bytes` | `262144` (256 KiB) | Maximum payload bytes per published event |
+| `--run-idle-timeout` | `2m` | Seal unleased silent active runs with `idle_timeout` |
+| `--lease-ttl` | `30s` | Default heartbeat lease TTL (capped at `--run-idle-timeout`) |
+| `--history-ttl` | `15m` | Evict finished-run history older than this (latest run measured from its end) |
+| `--max-history-bytes` | `8388608` (8 MiB) | Per-session byte cap for finished-run history |
+| `--max-active-run-bytes` | `16777216` (16 MiB) | Per-session byte cap for the pinned active run (events + commands) |
+| `--meta-ttl` | `24h` | Drop idle session stream metadata and rotate epoch |
 
 ---
 
-## HTTP API Summary
+## Project Layout & Verification
 
-| Method & Path | Description |
-| :--- | :--- |
-| `GET /healthz` | Status and process `instance_id`. |
-| `POST /v1/sessions` | Create a session stream (`201`). Optional `{"session_id":"..."}`. |
-| `GET /v1/sessions` | List sessions (`meta` with `epoch`, `state`, `earliest_seq`, `latest_seq`, `active_run_start_seq`, `active_run_id`, `pending_interrupt_ids`, `lease` `{"ttl_ms","expires_at"}`, `command_earliest_seq`, `command_latest_seq`; `subscriber_count`). |
-| `GET /v1/sessions/{id}` | Inspect one session (`200` / `404`). |
-| `POST /v1/sessions/{id}/events` | Publish `{"type","run_id","interrupt_id","run_policy","payload","idempotency_key"}` → `{"epoch","seq","deduplicated"}`. `approval_requested` needs `interrupt_id`. `run_policy` (`run_started` only): `reject` (default), `interrupt` (the run_started seq follows the `run_interrupted` of the preempted run) or `enqueue` (the call blocks until the active run ends); both need a `run_id`. `400` invalid, `409` `active_run_exists` / `run_not_interruptible` (the active run has no `run_id`) / `no_active_run` / `run_mismatch`, `413` `event_too_large` / `active_run_quota_exceeded`, `503` `broker_closed` (also for a queued call at shutdown). |
-| `GET /v1/sessions/{id}/stream` | Resumable SSE (`Last-Event-ID` header or `?after_seq=<epoch>:<seq>`). |
-| `POST /v1/sessions/{id}/commands` | Submit a command for the active run, same body → command cursor `{"epoch","seq","deduplicated"}`. `409` `no_active_run` / `run_mismatch`; `approval_resolved` needs a pending `interrupt_id` (`409 approval_not_pending`; use one `idempotency_key` per click). `cancel` and `approval_resolved` are exempt from `413 active_run_quota_exceeded`. |
-| `GET /v1/sessions/{id}/commands/stream` | Resumable SSE of the active run's commands; a fresh subscription replays every command of the run. |
-| `POST /v1/sessions/{id}/heartbeat` | Lease the active run `{"run_id","lease_ttl_ms"}` → `{"ttl_ms","expires_at"}`; no seq, no SSE frame. `run_id` required, TTL defaults to `--lease-ttl` and is capped at `--run-idle-timeout`. `400` invalid, `409` `no_active_run` / `run_mismatch` (the worker is fenced). |
-
-Server flags for the hot window: `--max-event-bytes`, `--max-active-run-bytes`, `--max-history-bytes`, `--history-ttl`, `--run-idle-timeout`, `--lease-ttl`, `--meta-ttl`.
-
----
-
-## Testing / 测试验证
-
-```bash
-make check   # gofmt + go vet + go test -race -count=2
-make lint    # golangci-lint (includes gocognit <= 15)
+```text
+cmd/seamline/         HTTP/SSE server entrypoint & graceful shutdown
+cmd/simworker/        Reference agent worker (retries, leases, commands, approvals, run policies)
+internal/model/       Wire/domain types & <epoch>:<seq> cursor parser
+internal/hotwindow/   Storage interface & per-stream locked ring-buffer MemoryStorage
+internal/broker/      Per-session actors, lock-free caches, zero-gap replay + frame cache, FIFO queue, sweeper
+internal/server/      REST + W3C SSE handler, pooled buffers, CORS & error mapping
+invariants_test.go    Executable architecture checks (go 1.23 stdlib-only, 4-layer imports, lock hierarchy, wire safety)
 ```
 
+Run the full verification gate (`gofmt`, `go vet`, `golangci-lint` with `gocognit <= 15`, `go test -race -count=2 ./...`, and `CGO_ENABLED=0` static builds):
+
+```bash
+make check
+```
+
+Other useful targets: `make run`, `make test`, `make lint`, `make build`, `make help`. See [AGENTS.md](AGENTS.md) for repository agent instructions.
+
 ---
 
-## Engineering Constraints / 工程规范
+## Roadmap
 
-- [Repository instructions (`AGENTS.md`)](AGENTS.md) — engineering constraints and verification gates.
-
----
-
-## Roadmap / 演进路线图
-
-- **Phase 1 (done):** Per-session actor broker, atomic catch-up to live handoff, slow-subscriber eviction (`stream_error`), idle actor eviction, HTTP/SSE server, CLI worker simulator, `gocognit <= 15` CI gates.
-- **Phase 2a (implemented — Pure Event Cursor & Pinned-Run Hot Window):** Unify data events around a payload-opaque **monotonic event cursor (`<epoch>:<seq>`)** with per-session epochs (`MetaTTL`), **pinned active-run byte ring buffer** (`active_run_start_seq` exempting uncommitted runs from `HistoryTTL` / `MaxHistoryBytes` truncation, guarded by `MaxEventBytes` & `MaxActiveRunBytes`), `idempotency_key` deduplication, and explicit `event: cursor_reset` (`epoch_mismatch` / `cursor_expired` / `cursor_ahead`).
-- **Phase 2b-1 (implemented — Run Guard & Worker Control Channel):** One run per session (`409 active_run_exists`), optional `run_id` fencing (`no_active_run` / `run_mismatch`) with `run_id` stamped on every event of a run, and a run-scoped, resumable command stream (`POST /commands` + `GET /commands/stream`) for `cancel` / `steer` and custom commands. `simworker` follows both.
-- **Phase 2b-2 (implemented — Approval Gate & Worker Leases):** `approval_requested` / `approval_resolved` gates keyed by `interrupt_id` (parallel gates, `waiting_approval`, `409 approval_not_pending`), and opt-in heartbeat leases (`POST /heartbeat`) that replace the idle timeout and seal lost workers with `worker_lost`. `simworker` heartbeats and supports `--approval`.
-- **Phase 2b-3 (implemented — Run Policies):** `run_policy` on `run_started`: `reject`, `interrupt` (one commit ends the active, fenced run with `run_interrupted {"reason":"preempted"}` and starts the new one) and `enqueue` (a FIFO queue in the session actor; the next run starts at the seq right after the run end, a caller that disconnects leaves the queue). `simworker` supports `--run-policy`.
-- **Phase 3 (Production Scale-Out):** Pluggable **Redis hot-window backend** (`Streams + EXPIRE` with transparent pipeline micro-batching; permanent history stays in client storage or business primary DBs), publisher/subscriber token auth, and `/metrics` observability.
+- **Phase 1 (Done):** Per-session actor broker, atomic catch-up to live handoff, slow-subscriber eviction, idle actor eviction, HTTP/SSE server, `simworker`, `gocognit <= 15` CI gates.
+- **Phase 2a (Done — Pure Event Cursor & Pinned Hot Window):** Payload-opaque `<epoch>:<seq>` cursor, per-session epochs + `MetaTTL`, pinned active-run ring buffer, three-tier byte quotas, `idempotency_key`, `event: cursor_reset`.
+- **Phase 2b (Done — Stateful Agent Control Plane):** `run_policy` (`reject` / `interrupt` / `enqueue`), `run_id` fencing, run-scoped resumable command stream (`cancel` / `steer`), atomic `interrupt_id` approval gates (`waiting_approval`), and worker heartbeat leases (`worker_lost`).
+- **Phase 3 (Planned — Scale-Out):** Pluggable `RedisStorage` backend (Redis Streams + `EXPIRE` + micro-batched pipelines), publisher/subscriber token authentication, and `/metrics` observability.
 
 ---
 
