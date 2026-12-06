@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -17,25 +18,37 @@ const (
 	createBodyLimit      = 1 << 20
 )
 
+var (
+	hdrCORSOrigin  = []string{"*"}
+	hdrCORSMethods = []string{"GET, POST, OPTIONS"}
+	hdrCORSHeaders = []string{"Content-Type, Last-Event-ID"}
+)
+
 type Config struct {
 	KeepaliveInterval time.Duration
 }
 
 type publishFunc func(ctx context.Context, sessionID string, req model.PublishRequest) (model.PublishResult, error)
 
-type subscribeFunc func(ctx context.Context, sessionID string, after model.Cursor) (*broker.Subscription, error)
+type openStreamFunc func(ctx context.Context, sessionID string, after model.Cursor) (*broker.Stream, error)
 
 type handler struct {
 	broker         *broker.Broker
 	keepalive      time.Duration
 	maxPublishBody int64
+	healthzBody    []byte
 }
 
 func NewHandler(b *broker.Broker, cfg Config) http.Handler {
+	healthz, _ := json.Marshal(map[string]string{
+		"status":      "ok",
+		"instance_id": b.InstanceID(),
+	})
 	h := &handler{
 		broker:         b,
 		keepalive:      cfg.KeepaliveInterval,
 		maxPublishBody: int64(b.MaxEventBytes()) + publishEnvelopeBytes,
+		healthzBody:    append(healthz, '\n'),
 	}
 	if h.keepalive <= 0 {
 		h.keepalive = DefaultKeepaliveInterval
@@ -47,18 +60,19 @@ func NewHandler(b *broker.Broker, cfg Config) http.Handler {
 	mux.HandleFunc("GET /v1/sessions", h.handleListSessions)
 	mux.HandleFunc("GET /v1/sessions/{id}", h.handleInspectSession)
 	mux.HandleFunc("POST /v1/sessions/{id}/events", h.publishWith(b.Publish))
-	mux.HandleFunc("GET /v1/sessions/{id}/stream", h.streamWith(b.Subscribe))
+	mux.HandleFunc("GET /v1/sessions/{id}/stream", h.streamWith(b.OpenStream))
 	mux.HandleFunc("POST /v1/sessions/{id}/commands", h.publishWith(b.Submit))
-	mux.HandleFunc("GET /v1/sessions/{id}/commands/stream", h.streamWith(b.SubscribeCommands))
+	mux.HandleFunc("GET /v1/sessions/{id}/commands/stream", h.streamWith(b.OpenCommandStream))
 	mux.HandleFunc("POST /v1/sessions/{id}/heartbeat", h.handleHeartbeat)
 	return withCORS(mux)
 }
 
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Last-Event-ID")
+		h := w.Header()
+		h["Access-Control-Allow-Origin"] = hdrCORSOrigin
+		h["Access-Control-Allow-Methods"] = hdrCORSMethods
+		h["Access-Control-Allow-Headers"] = hdrCORSHeaders
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -68,10 +82,9 @@ func withCORS(next http.Handler) http.Handler {
 }
 
 func (h *handler) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{
-		"status":      "ok",
-		"instance_id": h.broker.InstanceID(),
-	})
+	w.Header()["Content-Type"] = hdrContentTypeJSON
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(h.healthzBody)
 }
 
 func (h *handler) handleCreateSession(w http.ResponseWriter, r *http.Request) {
@@ -113,10 +126,12 @@ func (h *handler) handleInspectSession(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	var req model.HeartbeatRequest
-	if err := decodeJSON(w, r, publishEnvelopeBytes, &req); err != nil {
+	release, err := decodeJSON(w, r, publishEnvelopeBytes, &req)
+	if err != nil {
 		writeErr(w, r, err)
 		return
 	}
+	defer release()
 	lease, err := h.broker.Heartbeat(r.Context(), r.PathValue("id"), req)
 	if err != nil {
 		writeErr(w, r, err)
@@ -128,41 +143,41 @@ func (h *handler) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 func (h *handler) publishWith(publish publishFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req model.PublishRequest
-		if err := decodeJSON(w, r, h.maxPublishBody, &req); err != nil {
+		release, err := decodeJSON(w, r, h.maxPublishBody, &req)
+		if err != nil {
 			writeErr(w, r, err)
 			return
 		}
+		defer release()
 		res, err := publish(r.Context(), r.PathValue("id"), req)
 		if err != nil {
 			writeErr(w, r, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, res)
+		writePublishResult(w, res)
 	}
 }
 
-func (h *handler) streamWith(subscribe subscribeFunc) http.HandlerFunc {
+func (h *handler) streamWith(open openStreamFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sse, err := newSSEWriter(w)
 		if err != nil {
 			writeErr(w, r, err)
 			return
 		}
+		defer sse.release()
 		after, err := streamCursor(r)
 		if err != nil {
 			writeErr(w, r, err)
 			return
 		}
-		sub, err := subscribe(r.Context(), r.PathValue("id"), after)
+		st, err := open(r.Context(), r.PathValue("id"), after)
 		if err != nil {
 			writeErr(w, r, err)
 			return
 		}
-		defer sub.Cancel()
-
-		if sse.open(sub.Epoch) == nil {
-			sse.stream(r.Context(), sub, h.keepalive)
-		}
+		defer st.Close()
+		sse.stream(r.Context(), st, h.keepalive)
 	}
 }
 

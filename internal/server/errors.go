@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"sync"
 
 	"github.com/muyuzhong/seamline/internal/broker"
 	"github.com/muyuzhong/seamline/internal/model"
@@ -23,6 +25,8 @@ const (
 	codeRunNotInterruptible    = "run_not_interruptible"
 	codeBrokerClosed           = "broker_closed"
 	codeInternal               = "internal_error"
+
+	bodyMaxPoolCap = 64 << 10
 )
 
 var (
@@ -30,6 +34,12 @@ var (
 	errBodyTooLarge         = errors.New("request body exceeds the maximum event size")
 	errSessionNotFound      = errors.New("session not found")
 	errStreamingUnsupported = errors.New("streaming unsupported by response writer")
+
+	hdrContentTypeJSON = []string{"application/json; charset=utf-8"}
+
+	bodyBufPool = sync.Pool{
+		New: func() any { return bytes.NewBuffer(make([]byte, 0, 512)) },
+	}
 )
 
 var errorCodes = []struct {
@@ -52,17 +62,27 @@ var errorCodes = []struct {
 	{broker.ErrBrokerClosed, http.StatusServiceUnavailable, codeBrokerClosed},
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) error {
+func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) (func(), error) {
+	buf, _ := bodyBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	release := func() {
+		if buf.Cap() <= bodyMaxPoolCap {
+			buf.Reset()
+			bodyBufPool.Put(buf)
+		}
+	}
 	// Reading to EOF starts net/http's background read, which cancels r.Context() when the client goes away.
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	_, err := buf.ReadFrom(http.MaxBytesReader(w, r.Body, limit))
 	var tooLarge *http.MaxBytesError
 	switch {
 	case errors.As(err, &tooLarge):
-		return errBodyTooLarge
-	case err != nil || json.Unmarshal(raw, dst) != nil:
-		return errInvalidBody
+		release()
+		return nil, errBodyTooLarge
+	case err != nil || json.Unmarshal(buf.Bytes(), dst) != nil:
+		release()
+		return nil, errInvalidBody
 	default:
-		return nil
+		return release, nil
 	}
 }
 
@@ -93,7 +113,7 @@ func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header()["Content-Type"] = hdrContentTypeJSON
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
