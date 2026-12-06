@@ -676,3 +676,38 @@ func TestOversizedNewestEventIsKept(t *testing.T) {
 		t.Fatalf("an older oversized event must go once a newer one exists: window=%q", got)
 	}
 }
+
+func TestRingBufferWrapAroundAndVisitAfter(t *testing.T) {
+	// Keep ~10 events in a ring buffer of cap 16 and churn 50 events so head wraps multiple times.
+	s := NewMemoryStorage(WithRetention(Retention{MaxHistoryBytes: 10 * size("msg", 10)}))
+	w := newWriter(t, s, "wrap")
+	for i := 1; i <= 50; i++ {
+		w.must("msg", 10)
+	}
+	events, meta, err := s.ReadAfter(context.Background(), "wrap", 0)
+	if err != nil {
+		t.Fatalf("ReadAfter: %v", err)
+	}
+	if len(events) != 10 || events[0].Seq != 41 || events[9].Seq != 50 || meta.EarliestSeq != 41 || meta.LatestSeq != 50 {
+		t.Fatalf("wrapped ReadAfter = len %d [%d..%d] meta=%+v", len(events), events[0].Seq, events[len(events)-1].Seq, meta)
+	}
+
+	var visited []uint64
+	err = s.VisitAfter(context.Background(), "wrap", 43, false, func(m model.SessionMeta, p1, p2 []model.Event) {
+		if m.EarliestSeq != 41 || m.LatestSeq != 50 {
+			t.Fatalf("VisitAfter meta = %+v", m)
+		}
+		for _, ev := range p1 {
+			visited = append(visited, ev.Seq)
+		}
+		for _, ev := range p2 {
+			visited = append(visited, ev.Seq)
+		}
+	})
+	if err != nil {
+		t.Fatalf("VisitAfter: %v", err)
+	}
+	if !slices.Equal(visited, []uint64{44, 45, 46, 47, 48, 49, 50}) {
+		t.Fatalf("VisitAfter(43) = %v, want [44..50]", visited)
+	}
+}
