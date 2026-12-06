@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/muyuzhong/seamline/internal/hotwindow"
@@ -71,25 +72,31 @@ func normalizeConfig(cfg Config) Config {
 }
 
 type Broker struct {
-	store   hotwindow.Storage
-	cfg     Config
-	mu      sync.RWMutex
-	closed  bool
-	doneCh  chan struct{}
-	actors  map[string]*sessionActor
-	sweepWg sync.WaitGroup
-	subWg   sync.WaitGroup
+	store      hotwindow.Storage
+	memStore   *hotwindow.MemoryStorage // non-nil only for unwrapped *hotwindow.MemoryStorage
+	cfg        Config
+	mu         sync.RWMutex
+	closed     bool
+	closedFlag atomic.Bool
+	doneCh     chan struct{}
+	actors     map[string]*sessionActor
+	actorCache sync.Map // lock-free read-mostly mirror of actors for hot-path lookup
+	activeRuns sync.Map // sessionID -> *sessionActor with ActiveRunStartSeq != 0
+	sweepWg    sync.WaitGroup
+	subWg      sync.WaitGroup
 }
 
 func New(store hotwindow.Storage, cfg Config) *Broker {
 	if store == nil {
 		store = hotwindow.NewMemoryStorage()
 	}
+	memStore, _ := store.(*hotwindow.MemoryStorage)
 	b := &Broker{
-		store:  store,
-		cfg:    normalizeConfig(cfg),
-		doneCh: make(chan struct{}),
-		actors: make(map[string]*sessionActor),
+		store:    store,
+		memStore: memStore,
+		cfg:      normalizeConfig(cfg),
+		doneCh:   make(chan struct{}),
+		actors:   make(map[string]*sessionActor),
 	}
 	b.sweepWg.Add(1)
 	go b.sweepLoop()
@@ -118,14 +125,12 @@ func (b *Broker) activeActorCount() int {
 	return len(b.actors)
 }
 
-// checkOpen needs no lock: Close closes doneCh inside the b.mu section that sets closed.
+// checkOpen needs no lock: Close sets closedFlag inside the b.mu section that sets closed.
 func (b *Broker) checkOpen(ctx context.Context) error {
-	select {
-	case <-b.doneCh:
+	if b.closedFlag.Load() {
 		return ErrBrokerClosed
-	default:
-		return ctx.Err()
 	}
+	return ctx.Err()
 }
 
 func (b *Broker) acquireActor(ctx context.Context, sessionID string) (*sessionActor, error) {
@@ -137,20 +142,19 @@ func (b *Broker) acquireActor(ctx context.Context, sessionID string) (*sessionAc
 	if err != nil {
 		return nil, err
 	}
-	return b.registerActor(newSessionActor(meta, b.store, b.cfg.IdempotencyWindow, b.doneCh))
+	return b.registerActor(newSessionActor(meta, b.store, b.memStore, b.cfg.IdempotencyWindow, b.doneCh, &b.activeRuns))
 }
 
 func (b *Broker) pinnedActor(sessionID string) (*sessionActor, error) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if b.closed {
+	if b.closedFlag.Load() {
 		return nil, ErrBrokerClosed
 	}
-	actor := b.actors[sessionID]
-	if actor != nil {
-		actor.pin()
+	if v, ok := b.actorCache.Load(sessionID); ok {
+		if actor, ok := v.(*sessionActor); ok && actor.tryPin() {
+			return actor, nil
+		}
 	}
-	return actor, nil
+	return nil, nil
 }
 
 func (b *Broker) registerActor(candidate *sessionActor) (*sessionActor, error) {
@@ -160,11 +164,15 @@ func (b *Broker) registerActor(candidate *sessionActor) (*sessionActor, error) {
 		return nil, ErrBrokerClosed
 	}
 	if existing, ok := b.actors[candidate.sessionID]; ok {
-		existing.pin()
+		existing.pins.Add(1)
 		return existing, nil
 	}
-	candidate.pin()
+	candidate.pins.Store(1)
 	b.actors[candidate.sessionID] = candidate
+	b.actorCache.Store(candidate.sessionID, candidate)
+	if candidate.meta.ActiveRunStartSeq != 0 {
+		b.activeRuns.Store(candidate.sessionID, candidate)
+	}
 	return candidate, nil
 }
 
@@ -208,14 +216,15 @@ func (b *Broker) ListSessions(ctx context.Context) ([]model.SessionSnapshot, err
 }
 
 func (b *Broker) subscriberCount(sessionID string) int {
-	b.mu.RLock()
-	actor := b.actors[sessionID]
-	b.mu.RUnlock()
-	// Lock the actor only after releasing b.mu: b.mu must never wait on actor.mu.
-	if actor == nil {
+	v, ok := b.actorCache.Load(sessionID)
+	if !ok {
 		return 0
 	}
-	return actor.subscriberCount()
+	actor, ok := v.(*sessionActor)
+	if !ok {
+		return 0
+	}
+	return int(actor.events.subCount.Load())
 }
 
 func (b *Broker) Close() error {
@@ -223,8 +232,11 @@ func (b *Broker) Close() error {
 	var actors map[string]*sessionActor
 	if !b.closed {
 		b.closed = true
+		b.closedFlag.Store(true)
 		close(b.doneCh)
 		actors, b.actors = b.actors, make(map[string]*sessionActor)
+		b.actorCache.Clear()
+		b.activeRuns.Clear()
 	}
 	b.mu.Unlock()
 

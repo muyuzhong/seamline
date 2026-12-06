@@ -39,20 +39,15 @@ func (b *Broker) sweepOnce(now time.Time) {
 }
 
 func (b *Broker) sealExpiredRuns(now time.Time) {
-	b.mu.RLock()
-	actors := make([]*sessionActor, 0, len(b.actors))
-	for _, actor := range b.actors {
-		actors = append(actors, actor)
-	}
-	b.mu.RUnlock()
-
 	// No pins needed: eviction runs on this goroutine too and never drops an actor with an active run.
-	for _, actor := range actors {
-		if actor.mu.TryLock() {
+	b.activeRuns.Range(func(_, v any) bool {
+		actor, ok := v.(*sessionActor)
+		if ok && actor.mu.TryLock() {
 			actor.sealIfExpiredLocked(now, b.cfg.ActiveRunIdleTimeout)
 			actor.mu.Unlock()
 		}
-	}
+		return true
+	})
 }
 
 func (a *sessionActor) sealIfExpiredLocked(now time.Time, idleTimeout time.Duration) {
@@ -81,6 +76,7 @@ func (b *Broker) evictIdleActors(now time.Time) []string {
 	for id, actor := range b.actors {
 		if actor.evictable(now, b.cfg.IdleSessionTTL) {
 			delete(b.actors, id)
+			b.actorCache.Delete(id)
 			continue
 		}
 		live = append(live, id)

@@ -18,31 +18,42 @@ type sessionActor struct {
 	commands       feed
 	queue          []*runWaiter
 	closed         <-chan struct{}
+	activeRuns     *sync.Map
 	lastActiveNano atomic.Int64
-	pins           atomic.Int32
+	pins           atomic.Int32 // >=0 active pin count; -1 once evicted
 }
 
-func newSessionActor(meta model.SessionMeta, store hotwindow.Storage, idemWindow time.Duration, closed <-chan struct{}) *sessionActor {
-	return &sessionActor{
-		sessionID: meta.SessionID,
-		meta:      meta,
-		closed:    closed,
-		events: newFeed(store.Append, store.ReadAfter,
-			func(m model.SessionMeta) uint64 { return m.EarliestSeq },
-			func(m model.SessionMeta) uint64 { return m.LatestSeq }, idemWindow),
-		commands: newFeed(store.AppendCommand, store.ReadCommandsAfter,
-			func(m model.SessionMeta) uint64 { return m.CommandEarliestSeq },
-			func(m model.SessionMeta) uint64 { return m.CommandLatestSeq }, idemWindow),
+func newSessionActor(meta model.SessionMeta, store hotwindow.Storage, memStore *hotwindow.MemoryStorage, idemWindow time.Duration, closed <-chan struct{}, activeRuns *sync.Map) *sessionActor {
+	a := &sessionActor{
+		sessionID:  meta.SessionID,
+		meta:       meta,
+		closed:     closed,
+		activeRuns: activeRuns,
 	}
+	a.lastActiveNano.Store(time.Now().UnixNano())
+	a.events.init(store.Append, store.ReadAfter, memStore, false,
+		func(m model.SessionMeta) uint64 { return m.EarliestSeq },
+		func(m model.SessionMeta) uint64 { return m.LatestSeq }, idemWindow)
+	a.commands.init(store.AppendCommand, store.ReadCommandsAfter, memStore, true,
+		func(m model.SessionMeta) uint64 { return m.CommandEarliestSeq },
+		func(m model.SessionMeta) uint64 { return m.CommandLatestSeq }, idemWindow)
+	return a
 }
 
 func (a *sessionActor) touch() {
 	a.lastActiveNano.Store(time.Now().UnixNano())
 }
 
-func (a *sessionActor) pin() {
-	a.pins.Add(1)
-	a.touch()
+func (a *sessionActor) tryPin() bool {
+	for {
+		p := a.pins.Load()
+		if p < 0 {
+			return false
+		}
+		if a.pins.CompareAndSwap(p, p+1) {
+			return true
+		}
+	}
 }
 
 func (a *sessionActor) unpin() {
@@ -55,11 +66,19 @@ func eventDelivery(ev model.Event) model.Delivery {
 }
 
 func (a *sessionActor) commitLocked(ctx context.Context, f *feed, e model.Entry) (model.Event, error) {
+	wasActive := a.meta.ActiveRunStartSeq != 0
 	evs, meta, err := f.commit(ctx, a.sessionID, e)
 	if err != nil {
 		return model.Event{}, err
 	}
 	a.meta = meta
+	if isActive := meta.ActiveRunStartSeq != 0; isActive != wasActive && a.activeRuns != nil {
+		if isActive {
+			a.activeRuns.Store(a.sessionID, a)
+		} else {
+			a.activeRuns.Delete(a.sessionID)
+		}
+	}
 	for _, ev := range evs {
 		f.fanOutLocked(eventDelivery(ev))
 	}
@@ -69,15 +88,15 @@ func (a *sessionActor) commitLocked(ctx context.Context, f *feed, e model.Entry)
 }
 
 func (a *sessionActor) attachLocked(f *feed, sub *subscriber) subSnapshot {
-	f.subscribers[sub] = struct{}{}
+	f.addLocked(sub)
 	a.touch()
 	return subSnapshot{head: model.Cursor{Epoch: a.meta.Epoch, Seq: f.latest(a.meta)}, runStart: a.meta.ActiveRunStartSeq}
 }
 
-func (a *sessionActor) detach(f *feed, sub *subscriber) {
+func (a *sessionActor) detach(f *feed, sub *subscriber, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	f.dropLocked(sub, nil)
+	f.dropLocked(sub, err)
 	a.touch()
 }
 
@@ -85,25 +104,22 @@ func (a *sessionActor) closeSubscribers(err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, f := range []*feed{&a.events, &a.commands} {
-		for sub := range f.subscribers {
-			f.dropLocked(sub, err)
+		for len(f.subs) > 0 {
+			f.dropLocked(f.subs[len(f.subs)-1], err)
 		}
 	}
 }
 
-func (a *sessionActor) subscriberCount() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return len(a.events.subscribers)
-}
-
 func (a *sessionActor) evictable(now time.Time, idleTTL time.Duration) bool {
 	// TryLock: this runs under b.mu, which must never wait on actor.mu.
-	if a.pins.Load() > 0 || !a.mu.TryLock() {
+	if a.pins.Load() != 0 || !a.mu.TryLock() {
 		return false
 	}
 	defer a.mu.Unlock()
 	idle := now.Sub(time.Unix(0, a.lastActiveNano.Load())) > idleTTL
-	listening := len(a.events.subscribers) + len(a.commands.subscribers)
-	return idle && a.pins.Load() == 0 && listening == 0 && a.meta.ActiveRunStartSeq == 0
+	listening := len(a.events.subs) + len(a.commands.subs)
+	if !idle || listening != 0 || a.meta.ActiveRunStartSeq != 0 {
+		return false
+	}
+	return a.pins.CompareAndSwap(0, -1)
 }

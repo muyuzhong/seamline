@@ -15,10 +15,16 @@ type idemEntry struct {
 	expiresAt time.Time
 }
 
+type idemOrder struct {
+	key       string
+	expiresAt time.Time
+}
+
 type idemIndex struct {
-	window  time.Duration
-	seqs    map[string]idemEntry
-	pruneAt time.Time
+	window time.Duration
+	seqs   map[string]idemEntry
+	order  []idemOrder
+	head   int
 }
 
 func (x *idemIndex) lookup(key string, now time.Time) (uint64, bool) {
@@ -33,18 +39,32 @@ func (x *idemIndex) remember(key string, seq uint64, now time.Time) {
 	if x.seqs == nil {
 		x.seqs = make(map[string]idemEntry)
 	}
-	if !now.Before(x.pruneAt) {
-		for k, e := range x.seqs {
-			if !now.Before(e.expiresAt) {
-				delete(x.seqs, k)
-			}
+	for x.head < len(x.order) && !now.Before(x.order[x.head].expiresAt) {
+		old := x.order[x.head]
+		x.order[x.head] = idemOrder{}
+		x.head++
+		if cur, ok := x.seqs[old.key]; ok && cur.expiresAt.Equal(old.expiresAt) {
+			delete(x.seqs, old.key)
 		}
-		x.pruneAt = now.Add(x.window)
 	}
-	x.seqs[key] = idemEntry{seq: seq, expiresAt: now.Add(x.window)}
+	if x.head > 0 && x.head*2 >= len(x.order) {
+		n := copy(x.order, x.order[x.head:])
+		clear(x.order[n:])
+		x.order = x.order[:n]
+		x.head = 0
+	}
+	exp := now.Add(x.window)
+	x.seqs[key] = idemEntry{seq: seq, expiresAt: exp}
+	x.order = append(x.order, idemOrder{key: key, expiresAt: exp})
 }
 
 func hasJSON(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if raw[0] > ' ' {
+		return true
+	}
 	return len(bytes.TrimSpace(raw)) > 0
 }
 
@@ -126,7 +146,11 @@ func (b *Broker) publishOrEnqueue(ctx context.Context, a *sessionActor, f *feed,
 	if err := b.checkOpen(ctx); err != nil {
 		return model.PublishResult{}, nil, err
 	}
-	res, err := a.publishLocked(ctx, f, req, time.Now())
+	var now time.Time
+	if req.IdempotencyKey != "" {
+		now = time.Now()
+	}
+	res, err := a.publishLocked(ctx, f, req, now)
 	if req.RunPolicy != model.RunPolicyEnqueue || !errors.Is(err, ErrActiveRunExists) {
 		return res, nil, err
 	}
@@ -135,14 +159,17 @@ func (b *Broker) publishOrEnqueue(ctx context.Context, a *sessionActor, f *feed,
 }
 
 func (a *sessionActor) publishLocked(ctx context.Context, f *feed, req model.PublishRequest, now time.Time) (model.PublishResult, error) {
-	a.touch()
-	if seq, ok := f.idem.lookup(req.IdempotencyKey, now); ok {
-		return model.PublishResult{Epoch: a.meta.Epoch, Seq: seq, Deduplicated: true}, nil
+	if req.IdempotencyKey != "" {
+		if seq, ok := f.idem.lookup(req.IdempotencyKey, now); ok {
+			return model.PublishResult{Epoch: a.meta.Epoch, Seq: seq, Deduplicated: true}, nil
+		}
 	}
 	ev, err := a.commitLocked(ctx, f, entryOf(req))
 	if err != nil {
 		return model.PublishResult{}, err
 	}
-	f.idem.remember(req.IdempotencyKey, ev.Seq, now)
+	if req.IdempotencyKey != "" {
+		f.idem.remember(req.IdempotencyKey, ev.Seq, now)
+	}
 	return model.PublishResult{Epoch: ev.Epoch, Seq: ev.Seq}, nil
 }
