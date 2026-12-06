@@ -59,7 +59,7 @@ build: ## Build static seamline and simworker binaries (CGO_ENABLED=0) into ./bi
 run: ## Start Seamline server on :8080
 	$(GO) run ./cmd/seamline --addr :8080
 
-check: fmt-check vet test-race ## Run mandatory pre-PR verification gate (fmt-check + vet + test-race)
+check: fmt-check vet lint test-race build ## Run mandatory pre-PR verification gate (fmt-check + vet + lint + test-race + build)
 
 clean: ## Remove compiled ./bin artifacts
 	rm -rf $(BIN_DIR)

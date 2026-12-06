@@ -483,3 +483,55 @@ func TestSlowStorageOnSessionADoesNotBlockOtherSessions(t *testing.T) {
 		t.Fatalf("ListSessions: %v", err)
 	}
 }
+
+func TestCommandSubscriberPreventsIdleEviction(t *testing.T) {
+	ctx := context.Background()
+	b := New(hotwindow.NewMemoryStorage(), Config{IdleSessionTTL: 20 * time.Millisecond, SweepInterval: 5 * time.Millisecond})
+	closeBroker(t, b)
+
+	cmdSub, err := b.SubscribeCommands(ctx, "cmd-only", model.Cursor{})
+	if err != nil {
+		t.Fatalf("SubscribeCommands: %v", err)
+	}
+	mustPublish(t, b, "idle", ev("msg", ""))
+	waitFor(t, "idle actor evicted while command subscriber stays", func() bool { return b.activeActorCount() == 1 })
+	time.Sleep(50 * time.Millisecond)
+	if b.activeActorCount() != 1 {
+		t.Fatalf("actor with command subscriber must not be evicted")
+	}
+	cmdSub.Cancel()
+	waitFor(t, "actor evicted after command subscriber leaves", func() bool { return b.activeActorCount() == 0 })
+}
+
+func TestStorageIsAuthoritativeForReads(t *testing.T) {
+	ctx := context.Background()
+	store := hotwindow.NewMemoryStorage()
+	b := New(store, Config{})
+	closeBroker(t, b)
+
+	mustPublish(t, b, "auth", ev("msg", ""))
+	if _, _, err := store.Append(ctx, "auth", model.Entry{Type: "external"}); err != nil {
+		t.Fatalf("direct store.Append: %v", err)
+	}
+	if meta := mustInspect(t, b, "auth"); meta.LatestSeq != 2 {
+		t.Fatalf("Inspect must read storage directly, got LatestSeq=%d", meta.LatestSeq)
+	}
+	sessions, err := b.ListSessions(ctx)
+	if err != nil || len(sessions) != 1 || sessions[0].Meta.LatestSeq != 2 {
+		t.Fatalf("ListSessions must read storage directly: %+v err=%v", sessions, err)
+	}
+}
+
+func TestEventAndCommandIdempotencyNamespacesIsolated(t *testing.T) {
+	b := New(hotwindow.NewMemoryStorage(), Config{})
+	closeBroker(t, b)
+
+	start := ev(model.TypeRunStarted, "")
+	start.IdempotencyKey = "shared-key"
+	evRes := mustPublish(t, b, "ns", start)
+	cmd := command(model.TypeSteer, "", "shared-key")
+	cmdRes := mustSubmit(t, b, "ns", cmd)
+	if evRes.Seq != 1 || evRes.Deduplicated || cmdRes.Seq != 1 || cmdRes.Deduplicated {
+		t.Fatalf("event and command idempotency namespaces must not collide: ev=%+v cmd=%+v", evRes, cmdRes)
+	}
+}

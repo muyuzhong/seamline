@@ -194,18 +194,16 @@ make lint    # golangci-lint (includes gocognit <= 15)
 
 ---
 
-## Documentation & Engineering Specs / 架构与工程规范
+## Engineering Constraints / 工程规范
 
-- [Design decisions & roadmap (`docs/DESIGN_V2.md`)](docs/DESIGN_V2.md) — pure event cursor, pinned-run hot window and quotas, per-session epochs, idempotency, `seamline_cursor` database alignment, `cursor_reset`, and the stateful control plane that separates Seamline from Centrifugo.
-- [Architecture specification (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — event model, commit consistency, zero-gap handoff proof sketch, lock hierarchy, SSE wire protocol.
-- [Engineering constraints (`AGENTS.md`)](AGENTS.md) — hard invariants and verification gates.
+- [Repository instructions (`AGENTS.md`)](AGENTS.md) — engineering constraints and verification gates.
 
 ---
 
 ## Roadmap / 演进路线图
 
 - **Phase 1 (done):** Per-session actor broker, atomic catch-up to live handoff, slow-subscriber eviction (`stream_error`), idle actor eviction, HTTP/SSE server, CLI worker simulator, `gocognit <= 15` CI gates.
-- **Phase 2a (implemented — Pure Event Cursor & Pinned-Run Hot Window):** Unify data events around a payload-opaque **monotonic event cursor (`<epoch>:<seq>`)** with per-session epochs (`MetaTTL`), **pinned active-run byte ring buffer** (`active_run_start_seq` exempting uncommitted runs from `HistoryTTL` / `MaxHistoryBytes` truncation, guarded by `MaxEventBytes` & `MaxActiveRunBytes`), `idempotency_key` deduplication, and explicit `event: cursor_reset` (`epoch_mismatch` / `cursor_expired` / `cursor_ahead`). See [`docs/DESIGN_V2.md`](docs/DESIGN_V2.md).
+- **Phase 2a (implemented — Pure Event Cursor & Pinned-Run Hot Window):** Unify data events around a payload-opaque **monotonic event cursor (`<epoch>:<seq>`)** with per-session epochs (`MetaTTL`), **pinned active-run byte ring buffer** (`active_run_start_seq` exempting uncommitted runs from `HistoryTTL` / `MaxHistoryBytes` truncation, guarded by `MaxEventBytes` & `MaxActiveRunBytes`), `idempotency_key` deduplication, and explicit `event: cursor_reset` (`epoch_mismatch` / `cursor_expired` / `cursor_ahead`).
 - **Phase 2b-1 (implemented — Run Guard & Worker Control Channel):** One run per session (`409 active_run_exists`), optional `run_id` fencing (`no_active_run` / `run_mismatch`) with `run_id` stamped on every event of a run, and a run-scoped, resumable command stream (`POST /commands` + `GET /commands/stream`) for `cancel` / `steer` and custom commands. `simworker` follows both.
 - **Phase 2b-2 (implemented — Approval Gate & Worker Leases):** `approval_requested` / `approval_resolved` gates keyed by `interrupt_id` (parallel gates, `waiting_approval`, `409 approval_not_pending`), and opt-in heartbeat leases (`POST /heartbeat`) that replace the idle timeout and seal lost workers with `worker_lost`. `simworker` heartbeats and supports `--approval`.
 - **Phase 2b-3 (implemented — Run Policies):** `run_policy` on `run_started`: `reject`, `interrupt` (one commit ends the active, fenced run with `run_interrupted {"reason":"preempted"}` and starts the new one) and `enqueue` (a FIFO queue in the session actor; the next run starts at the seq right after the run end, a caller that disconnects leaves the queue). `simworker` supports `--run-policy`.

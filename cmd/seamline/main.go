@@ -38,7 +38,7 @@ func main() {
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	brk := broker.New(hotwindow.NewMemoryStorage(hotwindow.WithRetention(ret)), bCfg)
-	httpSrv := &http.Server{Addr: addr, Handler: server.NewHandler(brk, sCfg), ReadHeaderTimeout: 10 * time.Second}
+	httpSrv := newHTTPServer(addr, server.NewHandler(brk, sCfg))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -51,10 +51,18 @@ func main() {
 		}
 	}()
 	<-ctx.Done()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = brk.Close()
-	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+	if err := shutdownServer(brk, httpSrv, 5*time.Second); err != nil {
 		logger.Error("graceful http shutdown error", "error", err)
 	}
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+}
+
+func shutdownServer(brk *broker.Broker, srv *http.Server, timeout time.Duration) error {
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_ = brk.Close()
+	return srv.Shutdown(shutdownCtx)
 }
