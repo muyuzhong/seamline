@@ -605,13 +605,22 @@ func TestAppendCopiesPayload(t *testing.T) {
 		t.Fatalf("EnsureStream: %v", err)
 	}
 	payload := json.RawMessage(`{"text":"original"}`)
-	if _, _, err := s.Append(ctx, "copy", model.Entry{Type: "t", Payload: payload}); err != nil {
+	if _, _, err := s.Append(ctx, "copy", model.Entry{Type: model.TypeRunStarted, Payload: payload}); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 	payload[0] = 'X'
 	got, _, _ := s.ReadAfter(ctx, "copy", 0)
 	if string(got[0].Payload) != `{"text":"original"}` {
 		t.Fatalf("stored payload mutated via input buffer: %s", got[0].Payload)
+	}
+	cmdPayload := json.RawMessage(`{"text":"steer"}`)
+	if _, _, err := s.AppendCommand(ctx, "copy", model.Entry{Type: model.TypeSteer, Payload: cmdPayload}); err != nil {
+		t.Fatalf("AppendCommand: %v", err)
+	}
+	cmdPayload[0] = 'Y'
+	cmds, _, _ := s.ReadCommandsAfter(ctx, "copy", 0)
+	if string(cmds[0].Payload) != `{"text":"steer"}` {
+		t.Fatalf("stored command payload mutated via input buffer: %s", cmds[0].Payload)
 	}
 }
 

@@ -852,3 +852,51 @@ func TestTerminalStreamFrames(t *testing.T) {
 		}
 	})
 }
+
+func TestCORSPreflightAndErrorResponses(t *testing.T) {
+	_, srv := newTestEnv(t, "cors01", broker.Config{}, server.Config{})
+
+	req, err := http.NewRequest(http.MethodOptions, srv.URL+"/v1/sessions/s/events", nil)
+	if err != nil {
+		t.Fatalf("NewRequest OPTIONS: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("OPTIONS: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || resp.Header.Get("Access-Control-Allow-Origin") != "*" ||
+		!strings.Contains(resp.Header.Get("Access-Control-Allow-Headers"), "Last-Event-ID") {
+		t.Fatalf("OPTIONS response: status=%d headers=%v", resp.StatusCode, resp.Header)
+	}
+
+	errResp, err := http.Get(srv.URL + "/v1/sessions/missing")
+	if err != nil {
+		t.Fatalf("GET missing: %v", err)
+	}
+	_ = errResp.Body.Close()
+	if errResp.StatusCode != http.StatusNotFound || errResp.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("404 response must carry CORS header: status=%d headers=%v", errResp.StatusCode, errResp.Header)
+	}
+}
+
+type canceledErrStore struct {
+	*hotwindow.MemoryStorage
+}
+
+func (s *canceledErrStore) Append(_ context.Context, _ string, _ model.Entry) ([]model.Event, model.SessionMeta, error) {
+	return nil, model.SessionMeta{}, fmt.Errorf("upstream aborted: %w", context.Canceled)
+}
+
+func TestWrappedContextCanceledWritesErrorStatus(t *testing.T) {
+	brk := broker.New(&canceledErrStore{MemoryStorage: hotwindow.NewMemoryStorage()}, broker.Config{})
+	srv := httptest.NewServer(server.NewHandler(brk, server.Config{}))
+	t.Cleanup(func() {
+		_ = brk.Close()
+		srv.Close()
+	})
+	out := doPostRaw(t, srv.URL+"/v1/sessions/c/events", `{"type":"msg"}`, http.StatusInternalServerError)
+	if out["code"] != "internal_error" {
+		t.Fatalf("wrapped context.Canceled with live client must answer 500 internal_error, not empty 200: %v", out)
+	}
+}

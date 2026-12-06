@@ -1,0 +1,277 @@
+# Seamline
+
+**纯 Go 实现的可恢复 AI 流式代理——单调事件游标、活跃轮锁定、标准 SSE 与有状态 Agent 控制面（零外部依赖）。**
+
+[English](README.md) | 简体中文
+
+[![CI](https://github.com/muyuzhong/seamline/actions/workflows/ci.yml/badge.svg)](https://github.com/muyuzhong/seamline/actions/workflows/ci.yml)
+[![Go 1.23+](https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![零外部依赖](https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-%E4%BB%85%E6%A0%87%E5%87%86%E5%BA%93-2ea44f)](go.mod)
+[![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
+
+---
+
+## 为什么需要 Seamline？
+
+用 Server-Sent Events（SSE）向前端流式推送 AI Agent 输出时，只要用户按下 **F5**、切换网络或打开第二个标签页，正在生成的半截内容就会丢失——因为业务主数据库通常只在一轮任务彻底结束后才落库。
+
+**Seamline** 是一个零外部依赖、单二进制运行的短期热恢复窗口与 Agent 控制面，架设在后台 AI Worker 与客户端之间：
+
+- **全链路统一游标（`<epoch>:<seq>`）：** 所有事件载荷均为透明的 `json.RawMessage`（文本增量、并行工具调用的半截 JSON 参数碎片、思考过程、状态事件等）。每帧业务 SSE 都携带 `id: <epoch>:<seq>`，客户端通过 `Last-Event-ID` 或 `?after_seq=` 重连即可从下一条精确续传，零重传、零遗漏。
+- **活跃轮防截断锁定：** 从 `run_started` 到终态事件（`run_finished` / `run_failed` / `run_interrupted`）之间的全部事件免疫 `HistoryTTL` 与 `MaxHistoryBytes` 淘汰，中途刷新总能完整补发尚未落入主库的当前轮。
+- **显式断层协议（`cursor_reset`）：** 当游标来自旧纪元、已滑出热窗口或超前于服务端时，首帧显式下发 `event: cursor_reset`，并在同一条连接上紧接着补发保留窗口与实时流，绝不静默丢帧。
+- **有状态会话控制面：** 同一会话同时只允许一轮运行，通过 `run_policy` 支持 `reject`（默认拒绝）、`interrupt`（单次原子提交顶替当前轮）与 `enqueue`（FIFO 排队并在当前轮结束后无缝接棒）；配合可选 `run_id` 栅栏拦截过期 Worker，并提供可续传的反向命令流（`cancel` / `steer` 或自定义命令）。
+- **原子人工审批与 Worker 心跳租约：** 支持按 `interrupt_id` 挂起多个并行审批门禁（`waiting_approval`），多端连点由底层 CAS 保证全局严格放行首次（其余返回 `409 approval_not_pending`）；持心跳租约（`POST /heartbeat`）的 Worker 可无限等待人工审批，一旦崩溃失联则在租约到期后自动封存为 `worker_lost`。
+- **生产级防护开箱即用：** 三层字节配额（`MaxEventBytes`、`MaxActiveRunBytes`、`MaxHistoryBytes`）、`idempotency_key` 重试去重、非阻塞慢消费者踢除，以及静默僵尸轮自动封存。
+
+---
+
+## 系统架构
+
+```text
+  AI Worker / Agent                 Seamline（每会话 Actor + 热窗口）                            浏览器 / 移动端 / SDK
+ ┌────────────────────┐           ┌────────────────────────────────────────────────┐          ┌──────────────────────────────┐
+ │ POST /events       │           │ seq 1  user_message           可淘汰历史区     │          │ EventSource / 任意 SSE 客户端│
+ │  run_started       ├──────────►│ seq 2  run_started   ◄── active_run_start_seq  ├─────────►│ id: 9f8e7d6c5b4a:57          │
+ │  assistant_delta   │  {epoch,  │ seq 3  assistant_delta        锁定活跃区       │  每条    │ data: {"seq":57,…}           │
+ │  tool_call_delta   │   seq}    │ …                             （绝不淘汰）     │  事件    │                              │
+ │  run_finished      │           │ seq 57 assistant_delta                         │          │ F5 / 断线重连：              │
+ └────────────────────┘           └────────────────────────────────────────────────┘          │ Last-Event-ID → seq 58 …     │
+        ▲                                                                                     └──────────────┬───────────────┘
+        │ GET /commands/stream    ┌────────────────────────────────────────────────┐   POST /commands        │
+        └─────────────────────────┤ cmd 1  steer    cmd 2  cancel   （仅限当前轮） │◄────────────────────────┘
+          id: 9f8e7d6c5b4a:2      └────────────────────────────────────────────────┘   {"type":"cancel"}
+```
+
+### 热窗口分段保留模型
+
+```text
+  已淘汰历史  │  可淘汰历史区（HistoryTTL & MaxHistoryBytes） │  最近一轮保护（自结束起计 TTL）  │  锁定活跃轮（免淘汰）+ 当前轮命令
+──────────────┴───────────────────────────────────────────────┴──────────────────────────────────┴────────────────────────────────► seq
+ 1..earliest-1  earliest_seq                                                                       active_run_start_seq .. latest
+```
+
+- **定位边界：** Seamline 只负责活跃期与短期热恢复窗口，不做永久主库；长期历史保存在业务主数据库或客户端本地，通过 `run_finished` 返回的最终游标 `seamline_cursor`（`<epoch>:<seq>`）与主库事务因果对齐。
+- **每会话独立 `epoch`：** 历史淘汰只清理旧事件，绝不重置会话 `epoch` 或 `seq` 计数器；只有空闲超过 `MetaTTL` 才会回收整个流并在重建时轮换新 `epoch`。
+
+---
+
+## 快速上手
+
+环境要求：**Go 1.23+**（仅依赖 Go 标准库）。
+
+### 1. 启动服务
+
+```bash
+go run ./cmd/seamline --addr :8080    # 或运行：make run
+```
+
+### 2. 订阅并跑通一轮模拟 Agent 任务
+
+在一个终端打开 SSE 订阅流（可在生成中途 `Ctrl+C` 后携带 `-H 'Last-Event-ID: <epoch>:<seq>'` 重连体验断点续播）：
+
+```bash
+curl -N http://localhost:8080/v1/sessions/demo-1/stream
+```
+
+在另一个终端启动内置的模拟 Worker，发布带并行工具调用的一轮任务：
+
+```bash
+go run ./cmd/simworker --server http://localhost:8080 --session demo-1 --delay 30ms --tools 2
+```
+
+`simworker` 会依次发布 `run_started`、`user_message`、交错的 `assistant_delta` / `tool_call_delta` 以及 `run_finished`，全程携带 `run_id` 栅栏、逐条 `idempotency_key` 幂等重试、后台心跳续约，并持续监听反向命令流。
+
+### 3. 体验插话、取消、人工审批与并发策略
+
+<details>
+<summary><strong>中途插话（steer）与立即停止（cancel）</strong></summary>
+
+把输出节奏调慢（`--delay 300ms`），并在另一个终端发送控制命令：
+
+```bash
+go run ./cmd/simworker --session demo-1 --delay 300ms --tools 2
+
+curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands \
+  -H 'Content-Type: application/json' -d '{"type":"steer","payload":{"text":"重点讲讲 Redis 方案"}}'
+
+curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands \
+  -H 'Content-Type: application/json' -d '{"type":"cancel","payload":{"reason":"user"}}'
+```
+
+`steer` 会在下一小段边界以 `user_message` 注入同一轮继续生成；`cancel` 会立即中断 Worker 并提交 `run_interrupted {"reason":"cancelled"}`。
+
+</details>
+
+<details>
+<summary><strong>多工具并行人工审批（--approval）与 Worker 失联封存</strong></summary>
+
+开启 `--approval` 后，`simworker` 会为每个工具调用挂起审批门禁，并依靠心跳租约持续等待人工答复：
+
+```bash
+go run ./cmd/simworker --session demo-1 --tools 2 --approval
+
+# 查看待审批门禁（"state":"waiting_approval","pending_interrupt_ids":["call_1","call_2"]）
+curl -s http://localhost:8080/v1/sessions/demo-1
+
+# 首次点击放行；另一标签页携带新 idempotency_key 点击同一门禁会收到 409 approval_not_pending
+curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands -H 'Content-Type: application/json' \
+  -d '{"type":"approval_resolved","interrupt_id":"call_1","payload":{"decision":"approve"},"idempotency_key":"tab-a-1"}'
+curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands -H 'Content-Type: application/json' \
+  -d '{"type":"approval_resolved","interrupt_id":"call_1","payload":{"decision":"deny"},"idempotency_key":"tab-b-1"}'
+
+# 放行剩余门禁后，Worker 发布 tool_result 并正常结束本轮
+curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands -H 'Content-Type: application/json' \
+  -d '{"type":"approval_resolved","interrupt_id":"call_2","payload":{"decision":"deny"},"idempotency_key":"tab-a-2"}'
+```
+
+若等待期间强杀 Worker（如 `kill -9`），心跳中断后 Seamline 会在租约到期时自动封存该轮为 `run_failed {"reason":"worker_lost"}`。
+
+</details>
+
+<details>
+<summary><strong>同会话 Run 并发策略（<code>reject</code> / <code>enqueue</code> / <code>interrupt</code>）</strong></summary>
+
+```bash
+go run ./cmd/simworker --session demo-2 --run-id run_a --delay 300ms &
+go run ./cmd/simworker --session demo-2 --run-id run_b                         # 409 active_run_exists
+go run ./cmd/simworker --session demo-2 --run-id run_b --run-policy enqueue    # 进入 FIFO 队列，run_a 结束后立即接棒
+go run ./cmd/simworker --session demo-2 --run-id run_c --run-policy interrupt  # 原子顶替 run_a（reason: preempted）
+```
+
+被顶替的旧 Worker 在下一次发布或心跳时会收到 `409 run_mismatch` 并安静退出，不会再写入终态事件污染新轮。
+
+</details>
+
+<details>
+<summary><strong>使用 <code>curl</code> 直接调用 HTTP API</strong></summary>
+
+```bash
+curl -s http://localhost:8080/healthz
+
+# 开启带栅栏的 Run 并发布幂等增量事件
+curl -s -X POST http://localhost:8080/v1/sessions/chat-42/events \
+  -H 'Content-Type: application/json' -d '{"type":"run_started","run_id":"run-1"}'
+curl -s -X POST http://localhost:8080/v1/sessions/chat-42/events \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"assistant_delta","run_id":"run-1","payload":{"text":"你好，"},"idempotency_key":"run-1:1"}'
+
+# 向当前活跃轮发送命令并订阅命令流
+curl -s -X POST http://localhost:8080/v1/sessions/chat-42/commands \
+  -H 'Content-Type: application/json' -d '{"type":"steer","payload":{"text":"简洁一些"},"idempotency_key":"ui-1"}'
+curl -N --max-time 2 http://localhost:8080/v1/sessions/chat-42/commands/stream
+
+# 结束当前轮、查询会话元数据，并按游标恢复订阅
+curl -s -X POST http://localhost:8080/v1/sessions/chat-42/events \
+  -H 'Content-Type: application/json' -d '{"type":"run_finished","run_id":"run-1"}'
+curl -s http://localhost:8080/v1/sessions/chat-42
+curl -N -H 'Last-Event-ID: <epoch>:2' http://localhost:8080/v1/sessions/chat-42/stream
+```
+
+</details>
+
+---
+
+## SSE 传输协议
+
+```text
+: connected epoch=9f8e7d6c5b4a
+
+id: 9f8e7d6c5b4a:2
+data: {"seq":2,"epoch":"9f8e7d6c5b4a","type":"run_started","run_id":"run_1","created_at":"2026-11-24T12:00:00Z"}
+
+id: 9f8e7d6c5b4a:3
+data: {"seq":3,"epoch":"9f8e7d6c5b4a","type":"assistant_delta","run_id":"run_1","payload":{"text":"Seamline "},"created_at":"2026-11-24T12:00:01Z"}
+
+event: cursor_reset
+data: {"reason":"cursor_expired","requested_epoch":"9f8e7d6c5b4a","requested_seq":1,"current_epoch":"9f8e7d6c5b4a","earliest_seq":2,"latest_seq":57,"active_run_start_seq":2}
+
+event: stream_error
+data: {"error":"slow_subscriber"}
+```
+
+- **业务事件帧**始终携带 `id: <epoch>:<seq>` 且**不写 `event:` 行**（浏览器 `EventSource` 默认作为 `message` 派发），避免生产者自定义 `type` 与控制帧重名。
+- **控制帧**（`cursor_reset` 仅作为首帧出现；`stream_error` 在关闭流前发出）**不带 `id:` 行**，且绝不使用 `event: error`（避免与浏览器 `EventSource` 网络异常事件冲突）。
+- **游标解析优先级：** 优先读取 `Last-Event-ID` 请求头，其次读取 `?after_seq=<epoch>:<seq>` 查询参数；均未传时视为全新订阅，直接补发保留窗口且不发 `cursor_reset`。
+- **命令流协议一致：** `GET /v1/sessions/{id}/commands/stream` 复用完全相同的 SSE 帧格式与会话 `epoch`，仅使用独立的命令序号空间。
+
+---
+
+## HTTP API 参考
+
+| 方法与路径 | 请求体 / 参数 | 响应与说明 |
+| :--- | :--- | :--- |
+| `GET /healthz` | — | `200` `{"status":"ok","instance_id":"..."}`。 |
+| `POST /v1/sessions` | 可选 `{"session_id":"..."}` | `201` `SessionMeta`（省略时自动生成 ID）。 |
+| `GET /v1/sessions` | — | `200` 会话快照列表 `[{meta, subscriber_count}]`。 |
+| `GET /v1/sessions/{id}` | — | `200` 单个会话快照，不存在返回 `404 not_found`。 |
+| `POST /v1/sessions/{id}/events` | `{"type","run_id?","interrupt_id?","run_policy?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}`。`run_policy` 仅用于 `run_started`：`reject`（默认）、`interrupt` 或 `enqueue`（后两者必填 `run_id`）；`approval_requested` 必填 `interrupt_id`。 |
+| `GET /v1/sessions/{id}/stream` | `Last-Event-ID` 或 `?after_seq=<epoch>:<seq>` | `200` `text/event-stream` 可续传事件流。 |
+| `POST /v1/sessions/{id}/commands` | `{"type","run_id?","interrupt_id?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}`（命令序号）。要求存在活跃轮；`cancel` 与 `approval_resolved` 豁免 `MaxActiveRunBytes` 配额。 |
+| `GET /v1/sessions/{id}/commands/stream` | `Last-Event-ID` 或 `?after_seq=<epoch>:<seq>` | `200` `text/event-stream` 当前活跃轮命令流（轮结束清空命令，保留序号计数器）。 |
+| `POST /v1/sessions/{id}/heartbeat` | `{"run_id","lease_ttl_ms?"}` | `200` `{"ttl_ms","expires_at"}`。不占 `seq`、不发 SSE；TTL 默认 `--lease-ttl`，上限 `--run-idle-timeout`。 |
+
+### 错误码约定
+
+所有错误统一返回 `{"error":"...","code":"..."}`：
+
+| HTTP 状态码 | 错误 `code` | 原因 |
+| :---: | :--- | :--- |
+| `400` | `invalid_request` | 缺少必填字段（`type`/`run_id`/`interrupt_id`）、非法 JSON 或尾部脏数据、无效或误用 `run_policy`、负 `lease_ttl_ms`、非法游标。 |
+| `404` | `not_found` | 会话不存在（`GET /v1/sessions/{id}`）。 |
+| `409` | `active_run_exists` / `run_not_interruptible` / `no_active_run` / `run_mismatch` / `approval_not_pending` | Run 互斥、栅栏不匹配、抢占无 `run_id` 的旧轮，或审批门禁已被他人放行。 |
+| `413` | `event_too_large` / `active_run_quota_exceeded` | 单事件超过 `--max-event-bytes` 或活跃轮累计超过 `--max-active-run-bytes`。 |
+| `503` | `broker_closed` | 服务正在关闭（同时响应排队中的 `enqueue` 请求）。 |
+
+### 服务端启动参数（`cmd/seamline`）
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--addr` | `:8080` | HTTP 监听地址 |
+| `--sub-buffer` | `128` | 单订阅者实时通道缓冲大小 |
+| `--idle-ttl` | `30m` | 内存空闲会话 Actor 驱逐超时 |
+| `--keepalive` | `15s` | SSE `: keepalive` 保活注释间隔 |
+| `--max-event-bytes` | `262144`（256 KiB） | 单条发布事件的最大载荷字节数 |
+| `--run-idle-timeout` | `2m` | 无租约活跃轮静默超时封存时间（`idle_timeout`） |
+| `--lease-ttl` | `30s` | 心跳租约默认 TTL（不超过 `--run-idle-timeout`） |
+| `--history-ttl` | `15m` | 已完结历史事件过期时间（最近一轮从结束时刻起算） |
+| `--max-history-bytes` | `8388608`（8 MiB） | 单会话已完结历史区字节上限 |
+| `--max-active-run-bytes` | `16777216`（16 MiB） | 单会话锁定活跃轮字节上限（含事件与命令） |
+| `--meta-ttl` | `24h` | 空闲会话元数据整体回收并轮换 `epoch` 的时间 |
+
+---
+
+## 目录结构与测试验证
+
+```text
+cmd/seamline/         HTTP/SSE 服务入口与优雅关闭
+cmd/simworker/        参考 Agent Worker CLI（幂等重试、心跳租约、命令流、审批门禁、并发策略）
+internal/model/       领域/传输类型与 <epoch>:<seq> 游标解析
+internal/hotwindow/   Storage 接口与按流加锁的环形缓冲 MemoryStorage
+internal/broker/      每会话 Actor、无锁缓存、零缺口补发与帧缓存、FIFO 排队队列、后台清扫器
+internal/server/      REST + W3C SSE 传输层、缓冲池、CORS 与错误映射
+invariants_test.go    可执行架构守卫（go 1.23 零依赖、四层包依赖边界、锁顺序与帧安全静态检查）
+```
+
+运行完整验证门禁（包含 `gofmt`、`go vet`、`golangci-lint`（`gocognit <= 15`）、`go test -race -count=2 ./...` 以及 `CGO_ENABLED=0` 静态编译）：
+
+```bash
+make check
+```
+
+常用命令：`make run`、`make test`、`make lint`、`make build`、`make help`。仓库 Agent 指令见 [AGENTS.md](AGENTS.md)。
+
+---
+
+## 演进路线图
+
+- **Phase 1（已完成）：** 每会话 Actor 代理、原子追赶切换实时流、慢消费者踢除、空闲 Actor 驱逐、HTTP/SSE 服务、`simworker`、`gocognit <= 15` CI 门禁。
+- **Phase 2a（已完成 · 纯事件游标与热窗口）：** 载荷透明 `<epoch>:<seq>` 游标、每会话独立 `epoch` + `MetaTTL`、活跃轮锁定环形缓冲、三层硬字节配额、`idempotency_key`、`event: cursor_reset`。
+- **Phase 2b（已完成 · 有状态控制面）：** `run_policy`（`reject` / `interrupt` / `enqueue`）、`run_id` 栅栏、按轮限定的可续传命令流（`cancel` / `steer`）、`interrupt_id` 原子审批门禁（`waiting_approval`）与 Worker 心跳租约（`worker_lost`）。
+- **Phase 3（规划中 · 水平扩展）：** 可插拔 `RedisStorage` 后端（Redis Streams + `EXPIRE` + 透明微批管道）、发布/订阅分离鉴权令牌，以及 `/metrics` 可观测指标。
+
+---
+
+## 许可证
+
+[MIT License](LICENSE) © 2026 muyuzhong
