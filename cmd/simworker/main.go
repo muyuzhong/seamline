@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -17,121 +21,111 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unicode"
 
 	"github.com/muyuzhong/seamline/internal/model"
 )
 
-const defaultSimText = "Seamline gives every event the next monotonic cursor <epoch>:<seq> and pins the active run, so a disconnect or an F5 in the middle of a long answer resumes exactly at the next event."
+const (
+	defaultSimText = "Seamline gives every event the next monotonic cursor <epoch>:<seq> and pins the active run, so a disconnect or an F5 in the middle of a long answer resumes exactly at the next event."
+	reconnectDelay = 200 * time.Millisecond
+)
 
 var (
 	errInterrupted = errors.New("interrupted")
 	errCancelled   = errors.New("cancelled")
 )
 
-type simConfig struct {
-	base     string
-	session  string
-	runID    string
-	prompt   string
-	text     string
-	tools    int
-	delay    time.Duration
-	attempts int
-	approval bool
-	leaseTTL time.Duration
-	policy   model.RunPolicy
-}
+type (
+	simConfig struct {
+		base, session, runID, prompt, text string
+		tools, attempts                    int
+		delay, leaseTTL                    time.Duration
+		approval                           bool
+		policy                             model.RunPolicy
+	}
+	statusError struct {
+		code int
+		body string
+	}
+	publisher struct {
+		client          *http.Client
+		endpoint, runID string
+		attempts, n     int
+	}
+	commandWatcher struct {
+		url, runID string
+		cancel     context.CancelCauseFunc
+		steers     chan string
+		approvals  chan model.Event
+		logger     *slog.Logger
+		cursor     model.Cursor
+	}
+)
 
 func main() {
-	var (
-		serverURL = flag.String("server", "http://localhost:8080", "Seamline base URL")
-		sessionID = flag.String("session", "demo-1", "target session ID")
-		delay     = flag.Duration("delay", 30*time.Millisecond, "delay between streamed rounds of events")
-		text      = flag.String("text", defaultSimText, "assistant text to stream as assistant_delta events")
-		prompt    = flag.String("prompt", "Simulate a resumable AI assistant run.", "user_message content")
-		runID     = flag.String("run-id", "", "run ID used in payloads and idempotency keys (auto-generated if empty)")
-		tools     = flag.Int("tools", 0, "number of parallel tool calls whose JSON arguments stream interleaved with the text")
-		attempts  = flag.Int("attempts", 3, "attempts per publish; retries reuse the idempotency key")
-		approval  = flag.Bool("approval", false, "after streaming, wait for an approval_resolved command for every tool call (implies --tools 1)")
-		leaseTTL  = flag.Duration("lease-ttl", 0, "lease TTL requested by every heartbeat (0 uses the server default)")
-		policy    = flag.String("run-policy", "", "run_started policy while another run is active: reject (default), interrupt or enqueue")
-	)
+	var cfg simConfig
+	var policy string
+	var rb [6]byte
+	flag.StringVar(&cfg.base, "server", "http://localhost:8080", "Seamline base URL")
+	flag.StringVar(&cfg.session, "session", "demo-1", "target session ID")
+	flag.DurationVar(&cfg.delay, "delay", 30*time.Millisecond, "delay between streamed rounds of events")
+	flag.StringVar(&cfg.text, "text", defaultSimText, "assistant text to stream as assistant_delta events")
+	flag.StringVar(&cfg.prompt, "prompt", "Simulate a resumable AI assistant run.", "user_message content")
+	flag.StringVar(&cfg.runID, "run-id", "", "run ID used in payloads and idempotency keys (auto-generated if empty)")
+	flag.IntVar(&cfg.tools, "tools", 0, "number of parallel tool calls whose JSON arguments stream interleaved with the text")
+	flag.IntVar(&cfg.attempts, "attempts", 3, "attempts per publish; retries reuse the idempotency key")
+	flag.BoolVar(&cfg.approval, "approval", false, "after streaming, wait for an approval_resolved command for every tool call (implies --tools 1)")
+	flag.DurationVar(&cfg.leaseTTL, "lease-ttl", 0, "lease TTL requested by every heartbeat (0 uses the server default)")
+	flag.StringVar(&policy, "run-policy", "", "run_started policy while another run is active: reject (default), interrupt or enqueue")
 	flag.Parse()
 
-	toolCalls := max(*tools, 0)
-	if *approval {
-		toolCalls = max(toolCalls, 1)
+	_, _ = rand.Read(rb[:])
+	cfg.base, cfg.session = strings.TrimRight(strings.TrimSpace(cfg.base), "/"), strings.TrimSpace(cfg.session)
+	cfg.runID, cfg.text = cmp.Or(strings.TrimSpace(cfg.runID), "run_"+hex.EncodeToString(rb[:])), cmp.Or(cfg.text, defaultSimText)
+	cfg.tools, cfg.attempts, cfg.leaseTTL, cfg.policy = max(cfg.tools, 0), max(cfg.attempts, 1), max(cfg.leaseTTL, 0), model.RunPolicy(strings.TrimSpace(policy))
+	if cfg.approval {
+		cfg.tools = max(cfg.tools, 1)
 	}
-
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	cfg := simConfig{
-		base:     strings.TrimRight(strings.TrimSpace(*serverURL), "/"),
-		session:  strings.TrimSpace(*sessionID),
-		runID:    cmp.Or(strings.TrimSpace(*runID), newRunID()),
-		prompt:   *prompt,
-		text:     cmp.Or(*text, defaultSimText),
-		tools:    toolCalls,
-		delay:    *delay,
-		attempts: max(*attempts, 1),
-		approval: *approval,
-		leaseTTL: max(*leaseTTL, 0),
-		policy:   model.RunPolicy(strings.TrimSpace(*policy)),
-	}
 	if cfg.session == "" {
 		logger.Error("session ID must not be empty")
 		os.Exit(1)
 	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	last, err := runSimulation(ctx, cfg, logger)
-	switch {
-	case errors.Is(err, errCancelled):
+	if last, err := runSimulation(ctx, cfg, logger); errors.Is(err, errCancelled) {
 		logger.Info("run cancelled", "run_id", cfg.runID)
-	case fenced(err):
-		logger.Warn("run fenced: another run owns the session", "run_id", cfg.runID, "error", err)
+	} else if err != nil {
+		logger.Error("simulation failed", "run_id", cfg.runID, "fenced", fenced(err), "error", err)
 		os.Exit(1)
-	case err != nil:
-		logger.Error("simulation failed", "run_id", cfg.runID, "error", err)
-		os.Exit(1)
-	default:
+	} else {
 		logger.Info("run finished", "run_id", cfg.runID, "seamline_cursor", last.Cursor().String())
 	}
 }
 
-func newRunID() string {
-	var b [6]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("run_%d", time.Now().UnixNano())
-	}
-	return "run_" + hex.EncodeToString(b[:])
-}
-
 func runSimulation(ctx context.Context, cfg simConfig, logger *slog.Logger) (model.PublishResult, error) {
-	session := cfg.base + "/v1/sessions/" + url.PathEscape(cfg.session)
-	client := &http.Client{Timeout: 10 * time.Second}
+	session, client := cfg.base+"/v1/sessions/"+url.PathEscape(cfg.session), &http.Client{Timeout: 10 * time.Second}
 	pub := &publisher{client: client, endpoint: session + "/events", runID: cfg.runID, attempts: cfg.attempts}
-	if err := startRun(ctx, pub, cfg, logger); err != nil {
+	if _, err := pub.send(ctx, model.PublishRequest{Type: model.TypeRunStarted, RunPolicy: cfg.policy}, map[string]string{"run_id": cfg.runID}); err != nil {
 		return model.PublishResult{}, err
 	}
-
 	runCtx, cancel := context.WithCancelCause(ctx)
-	watcher := newCommandWatcher(session+"/commands/stream", cfg.runID, cancel, logger)
-	beat := &heartbeater{client: client, endpoint: session + "/heartbeat", fence: cancel, logger: logger,
-		req: model.HeartbeatRequest{RunID: cfg.runID, LeaseTTLMs: cfg.leaseTTL.Milliseconds()}}
-	var wg sync.WaitGroup
-	for _, loop := range []func(context.Context){watcher.run, beat.run} {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			loop(runCtx)
-		}()
+	w := &commandWatcher{
+		url: session + "/commands/stream", runID: cfg.runID, cancel: cancel,
+		steers: make(chan string, 256), approvals: make(chan model.Event, 256), logger: logger,
 	}
-	err := streamRun(runCtx, pub, watcher, cfg, logger)
-	if err != nil {
-		err = runFailure(ctx, runCtx, err)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); w.run(runCtx) }()
+	go func() {
+		defer wg.Done()
+		heartbeatLoop(runCtx, client, session+"/heartbeat", model.HeartbeatRequest{RunID: cfg.runID, LeaseTTLMs: cfg.leaseTTL.Milliseconds()}, cancel, logger)
+	}()
+	err := streamRun(runCtx, pub, w, cfg)
+	if err != nil && ctx.Err() != nil {
+		err = errInterrupted
+	} else if err != nil && runCtx.Err() != nil {
+		err = context.Cause(runCtx)
 	}
 	cancel(nil)
 	wg.Wait()
@@ -141,59 +135,39 @@ func runSimulation(ctx context.Context, cfg simConfig, logger *slog.Logger) (mod
 	return pub.publish(ctx, model.TypeRunFinished, map[string]string{"run_id": cfg.runID})
 }
 
-func startRun(ctx context.Context, pub *publisher, cfg simConfig, logger *slog.Logger) error {
-	logger.Info("starting run", "run_id", cfg.runID, "run_policy", cfg.policy)
-	res, err := pub.send(ctx, model.PublishRequest{Type: model.TypeRunStarted, RunPolicy: cfg.policy}, map[string]string{"run_id": cfg.runID})
-	if err == nil {
-		logger.Info("run started", "run_id", cfg.runID, "cursor", res.Cursor().String())
-	}
-	return err
-}
-
-func runFailure(ctx, runCtx context.Context, err error) error {
-	switch {
-	case ctx.Err() != nil:
-		return errInterrupted
-	case runCtx.Err() != nil:
-		return context.Cause(runCtx)
-	default:
-		return err
-	}
-}
-
-func streamRun(ctx context.Context, pub *publisher, cmds *commandWatcher, cfg simConfig, logger *slog.Logger) error {
+func streamRun(ctx context.Context, pub *publisher, cmds *commandWatcher, cfg simConfig) error {
 	if _, err := pub.publish(ctx, "user_message", map[string]string{"role": "user", "content": cfg.prompt}); err != nil {
 		return err
 	}
-	chunks, toolArgs := chunkText(cfg.text), buildToolArgs(cfg.tools)
-	logger.Info("streaming run", "run_id", cfg.runID, "text_chunks", len(chunks), "tools", len(toolArgs), "delay", cfg.delay.String())
+	chunks, toolArgs := chunkRunes(cfg.text, 6), make([][]string, cfg.tools)
 	rounds := len(chunks)
-	for _, parts := range toolArgs {
-		rounds = max(rounds, len(parts))
+	for t := range toolArgs {
+		toolArgs[t] = chunkRunes(fmt.Sprintf(`{"query":"seamline resume test %d","limit":%d}`, t+1, 5+t), 6)
+		rounds = max(rounds, len(toolArgs[t]))
 	}
-	for i := 0; i < rounds; i++ {
-		if i > 0 && !sleepWithContext(ctx, cfg.delay) {
+	for i := 0; ; i++ {
+		if i > 0 && i < rounds && !sleepCtx(ctx, cfg.delay) {
 			return errInterrupted
 		}
-		if err := publishSteers(ctx, pub, cmds.steers.drain()); err != nil {
+		if err := drainSteers(ctx, pub, cmds.steers); err != nil {
 			return err
+		}
+		if i == rounds {
+			break
 		}
 		if err := publishRound(ctx, pub, i, chunks, toolArgs); err != nil {
 			return err
 		}
 	}
-	if err := publishSteers(ctx, pub, cmds.steers.drain()); err != nil {
-		return err
-	}
 	if !cfg.approval {
 		return nil
 	}
-	return awaitApprovals(ctx, pub, cmds.approvals, toolArgs, logger)
+	return awaitApprovals(ctx, pub, cmds.approvals, toolArgs)
 }
 
-func publishSteers(ctx context.Context, pub *publisher, texts []string) error {
-	for _, text := range texts {
-		if _, err := pub.publish(ctx, "user_message", map[string]any{"role": "user", "content": text, "steer": true}); err != nil {
+func drainSteers(ctx context.Context, pub *publisher, steers <-chan string) error {
+	for len(steers) > 0 {
+		if _, err := pub.publish(ctx, "user_message", map[string]any{"role": "user", "content": <-steers, "steer": true}); err != nil {
 			return err
 		}
 	}
@@ -207,78 +181,220 @@ func publishRound(ctx context.Context, pub *publisher, i int, chunks []string, t
 		}
 	}
 	for t, parts := range toolArgs {
-		if i >= len(parts) {
-			continue
-		}
-		payload := map[string]string{"call_id": callID(t), "name": "search", "args_delta": parts[i]}
-		if _, err := pub.publish(ctx, "tool_call_delta", payload); err != nil {
-			return err
+		if i < len(parts) {
+			if _, err := pub.publish(ctx, "tool_call_delta", map[string]string{"call_id": fmt.Sprintf("call_%d", t+1), "name": "search", "args_delta": parts[i]}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-func callID(t int) string {
-	return fmt.Sprintf("call_%d", t+1)
+func awaitApprovals(ctx context.Context, pub *publisher, approvals <-chan model.Event, toolArgs [][]string) error {
+	pending := make(map[string]bool, len(toolArgs))
+	for t, parts := range toolArgs {
+		id := fmt.Sprintf("call_%d", t+1)
+		payload := map[string]any{"call_id": id, "name": "search", "args": json.RawMessage(strings.Join(parts, ""))}
+		if _, err := pub.send(ctx, model.PublishRequest{Type: model.TypeApprovalRequested, InterruptID: id}, payload); err != nil {
+			return err
+		}
+		pending[id] = true
+	}
+	for len(pending) > 0 {
+		select {
+		case <-ctx.Done():
+			return errInterrupted
+		case cmd := <-approvals:
+			if !pending[cmd.InterruptID] {
+				continue
+			}
+			delete(pending, cmd.InterruptID)
+			decision := "deny"
+			if jsonField(cmd.Payload, "decision") == "approve" {
+				decision = "approve"
+			}
+			if _, err := pub.publish(ctx, "tool_result", map[string]string{"call_id": cmd.InterruptID, "decision": decision}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
-func buildToolArgs(n int) [][]string {
-	out := make([][]string, n)
-	for t := range out {
-		args := fmt.Sprintf(`{"query":"seamline resume test %d","limit":%d}`, t+1, 5+t)
-		out[t] = chunkFixedRunes([]rune(args), 6)
-	}
-	return out
+func jsonField(raw json.RawMessage, key string) string {
+	var m map[string]string
+	_ = json.Unmarshal(raw, &m)
+	return m[key]
 }
 
-func sleepWithContext(ctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		return ctx.Err() == nil
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
-func chunkText(text string) []string {
+func chunkRunes(text string, width int) []string {
 	runes := []rune(text)
 	if len(runes) == 0 {
 		return []string{""}
 	}
-	if len(runes) <= 120 {
-		return chunkFixedRunes(runes, 2)
-	}
-	return chunkNaturalTokens(runes, 8)
-}
-
-func chunkFixedRunes(runes []rune, width int) []string {
 	out := make([]string, 0, (len(runes)+width-1)/width)
 	for i := 0; i < len(runes); i += width {
-		end := min(i+width, len(runes))
-		out = append(out, string(runes[i:end]))
+		out = append(out, string(runes[i:min(i+width, len(runes))]))
 	}
 	return out
 }
 
-func chunkNaturalTokens(runes []rune, maxBytes int) []string {
-	var chunks []string
-	var cur strings.Builder
-	for i, r := range runes {
-		cur.WriteRune(r)
-		space := unicode.IsSpace(r)
-		wordEnd := space && i+1 < len(runes) && !unicode.IsSpace(runes[i+1])
-		if wordEnd || (!space && cur.Len() >= maxBytes) {
-			chunks = append(chunks, cur.String())
-			cur.Reset()
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+func (e *statusError) Error() string { return fmt.Sprintf("status %d: %s", e.code, e.body) }
+func fenced(err error) bool {
+	var se *statusError
+	return errors.As(err, &se) && se.code == http.StatusConflict
+}
+
+func doHTTP(ctx context.Context, client *http.Client, method, endpoint string, body io.Reader, hdrs map[string]string, onOK func(io.Reader) error) error {
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
+	if err != nil {
+		return err
+	}
+	for k, v := range hdrs {
+		req.Header.Set(k, v)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		return &statusError{code: resp.StatusCode, body: strings.TrimSpace(string(b))}
+	}
+	return onOK(resp.Body)
+}
+
+func postJSON(ctx context.Context, client *http.Client, endpoint string, body, dst any) error {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	return doHTTP(ctx, client, http.MethodPost, endpoint, bytes.NewReader(raw), map[string]string{"Content-Type": "application/json"}, func(r io.Reader) error { return json.NewDecoder(r).Decode(dst) })
+}
+
+func (p *publisher) publish(ctx context.Context, eventType string, payload any) (model.PublishResult, error) {
+	return p.send(ctx, model.PublishRequest{Type: eventType}, payload)
+}
+
+func (p *publisher) send(ctx context.Context, req model.PublishRequest, payload any) (model.PublishResult, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return model.PublishResult{}, err
+	}
+	p.n++
+	req.RunID, req.Payload, req.IdempotencyKey = p.runID, raw, fmt.Sprintf("%s:%d", p.runID, p.n)
+	client := p.client
+	if req.RunPolicy == model.RunPolicyEnqueue {
+		client = &http.Client{}
+	}
+	for attempt := 1; ; attempt++ {
+		var res model.PublishResult
+		err := postJSON(ctx, client, p.endpoint, req, &res)
+		var se *statusError
+		if err == nil || attempt >= p.attempts || ctx.Err() != nil || (errors.As(err, &se) && se.code < http.StatusInternalServerError) {
+			return res, err
+		}
+		if !sleepCtx(ctx, time.Duration(attempt)*100*time.Millisecond) {
+			return model.PublishResult{}, errInterrupted
 		}
 	}
-	if cur.Len() > 0 {
-		chunks = append(chunks, cur.String())
+}
+
+func (p *publisher) abort(cause error) error {
+	if !fenced(cause) {
+		eventType := model.TypeRunFailed
+		if errors.Is(cause, errCancelled) || errors.Is(cause, errInterrupted) {
+			eventType = model.TypeRunInterrupted
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = p.publish(ctx, eventType, map[string]string{"run_id": p.runID, "reason": cause.Error()})
 	}
-	return chunks
+	return cause
+}
+
+func heartbeatLoop(ctx context.Context, client *http.Client, endpoint string, req model.HeartbeatRequest, fence context.CancelCauseFunc, logger *slog.Logger) {
+	for wait := reconnectDelay; ; {
+		var lease model.Lease
+		if err := postJSON(ctx, client, endpoint, req, &lease); err == nil {
+			wait = max(time.Duration(lease.TTLMs)*time.Millisecond/3, time.Millisecond)
+		} else if fenced(err) {
+			fence(err)
+			return
+		} else if ctx.Err() == nil {
+			logger.Warn("heartbeat failed", "error", err)
+		}
+		if !sleepCtx(ctx, wait) {
+			return
+		}
+	}
+}
+
+func (w *commandWatcher) run(ctx context.Context) {
+	client := &http.Client{}
+	for {
+		hdrs := map[string]string{"Accept": "text/event-stream"}
+		if !w.cursor.IsZero() {
+			hdrs["Last-Event-ID"] = w.cursor.String()
+		}
+		err := doHTTP(ctx, client, http.MethodGet, w.url, nil, hdrs, func(r io.Reader) error { return w.scanFrames(ctx, r) })
+		if ctx.Err() != nil || !sleepCtx(ctx, reconnectDelay) {
+			return
+		}
+		w.logger.Warn("command stream lost, reconnecting", "error", err, "cursor", w.cursor.String())
+	}
+}
+
+func (w *commandWatcher) scanFrames(ctx context.Context, body io.Reader) error {
+	sc := bufio.NewScanner(body)
+	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	for event, data := "", ""; sc.Scan(); {
+		if line := sc.Text(); line == "" {
+			if event == "" && data != "" {
+				w.handle(ctx, data)
+			}
+			event, data = "", ""
+		} else if k, v, _ := strings.Cut(line, ":"); k == "event" {
+			event = strings.TrimPrefix(v, " ")
+		} else if k == "data" {
+			data = strings.TrimPrefix(data+"\n"+strings.TrimPrefix(v, " "), "\n")
+		}
+	}
+	return cmp.Or(sc.Err(), io.ErrUnexpectedEOF)
+}
+
+func (w *commandWatcher) handle(ctx context.Context, data string) {
+	var cmd model.Event
+	if json.Unmarshal([]byte(data), &cmd) != nil || (cmd.Epoch == w.cursor.Epoch && cmd.Seq <= w.cursor.Seq) || cmd.RunID != w.runID {
+		return
+	}
+	w.cursor = cmd.Cursor()
+	if cmd.Type == model.TypeCancel {
+		w.cancel(errCancelled)
+	} else if cmd.Type == model.TypeSteer {
+		if text := jsonField(cmd.Payload, "text"); text != "" {
+			select {
+			case w.steers <- text:
+			case <-ctx.Done():
+			}
+		}
+	} else if cmd.Type == model.TypeApprovalResolved {
+		select {
+		case w.approvals <- cmd:
+		case <-ctx.Done():
+		}
+	}
 }
