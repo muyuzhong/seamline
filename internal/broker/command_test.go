@@ -69,7 +69,9 @@ func TestCommandsReachLateAndReconnectingWorkers(t *testing.T) {
 		t.Fatalf("a reconnect must resume after its cursor, got %+v", got)
 	}
 
-	mustPublish(t, b, sid, ev(model.TypeRunInterrupted, ""))
+	end := ev(model.TypeRunInterrupted, "")
+	end.RunID = "run_a"
+	mustPublish(t, b, sid, end)
 	if res := mustSubmit(t, b, sid, command(model.TypeCancel, "run_a", "ui-2")); !res.Deduplicated || res.Seq != 2 {
 		t.Fatalf("a retried cancel after the run ended must be deduplicated, not rejected: %+v", res)
 	}

@@ -54,6 +54,11 @@ func TerminalState(eventType string) (SessionState, bool) {
 	return s, ok
 }
 
+func IsLifecycleEvent(eventType string) bool {
+	_, term := terminalStates[eventType]
+	return term || eventType == TypeApprovalRequested
+}
+
 type Cursor struct {
 	Epoch string
 	Seq   uint64
@@ -85,9 +90,10 @@ func (r PublishResult) Cursor() Cursor { return Cursor{Epoch: r.Epoch, Seq: r.Se
 
 type (
 	Entry struct {
-		Type, RunID, InterruptID string
-		RunPolicy                RunPolicy
-		Payload                  json.RawMessage
+		Type, RunID, InterruptID, IdempotencyKey string
+		RunPolicy                                RunPolicy
+		Payload                                  json.RawMessage
+		IdempotencyTTL                           time.Duration
 	}
 	Event struct {
 		Seq         uint64          `json:"seq"`

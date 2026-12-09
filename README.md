@@ -205,7 +205,7 @@ data: {"error":"slow_subscriber"}
 | `POST /v1/sessions` | Optional `{"session_id":"..."}` | `201` `SessionMeta` (auto-generates ID when omitted). |
 | `GET /v1/sessions` | — | `200` list of `{meta, subscriber_count}` snapshots. |
 | `GET /v1/sessions/{id}` | — | `200` `{meta, subscriber_count}` or `404 not_found`. |
-| `POST /v1/sessions/{id}/events` | `{"type","run_id?","interrupt_id?","run_policy?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}`. `run_policy` (`run_started` only): `reject` (default), `interrupt`, or `enqueue` (`interrupt`/`enqueue` require `run_id`). `approval_requested` requires `interrupt_id`. |
+| `POST /v1/sessions/{id}/events` | `{"type","run_id?","interrupt_id?","run_policy?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}`. `run_policy` (`run_started` only): `reject` (default), `interrupt`, or `enqueue` (`interrupt`/`enqueue` require `run_id`). When the active run has a `run_id`, subsequent events must carry that `run_id`; terminal events and `approval_requested` (requires `interrupt_id`) require an active run. |
 | `GET /v1/sessions/{id}/stream` | `Last-Event-ID` or `?after_seq=<epoch>:<seq>` | `200` `text/event-stream` resumable event feed. |
 | `POST /v1/sessions/{id}/commands` | `{"type","run_id?","interrupt_id?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}` (command seq). Requires an active run. `cancel` and `approval_resolved` are exempt from `MaxActiveRunBytes`. |
 | `GET /v1/sessions/{id}/commands/stream` | `Last-Event-ID` or `?after_seq=<epoch>:<seq>` | `200` `text/event-stream` of the active run's commands (cleared on run end while keeping command seq). |
