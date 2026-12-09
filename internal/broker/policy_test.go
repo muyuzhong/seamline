@@ -270,7 +270,7 @@ func TestEnqueuedCallerThatLeavesFreesItsSlot(t *testing.T) {
 	closed := make(chan error, 1)
 	go func() { closed <- closing.Close() }()
 	<-closing.doneCh
-	if _, err := a.commitLocked(ctx, &a.events, model.Entry{Type: model.TypeRunFinished}); err != nil {
+	if _, err := a.commitLocked(ctx, &a.events, model.Entry{Type: model.TypeRunFinished, RunID: "run_a"}); err != nil {
 		t.Fatalf("run end during shutdown: %v", err)
 	}
 	a.mu.Unlock()

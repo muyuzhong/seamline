@@ -38,7 +38,7 @@ const (
 	DefaultIdleSessionTTL       = 30 * time.Minute
 	DefaultMaxEventBytes        = 256 << 10
 	DefaultActiveRunIdleTimeout = 2 * time.Minute
-	DefaultIdempotencyWindow    = 5 * time.Minute
+	DefaultIdempotencyWindow    = hotwindow.DefaultIdempotencyWindow
 	DefaultLeaseTTL             = 30 * time.Second
 	maxInLockReplay             = 2048
 	maxFrameCacheBytes          = 2 << 20
@@ -80,14 +80,6 @@ type (
 		head  model.Cursor
 		runAt uint64
 	}
-	idemEntry struct {
-		seq       uint64
-		expiresAt time.Time
-	}
-	idemOrder struct {
-		key       string
-		expiresAt time.Time
-	}
 	turnOutcome struct {
 		res model.PublishResult
 		err error
@@ -111,15 +103,11 @@ type (
 		data    []byte
 	}
 	feed struct {
-		isCmd      bool
-		idemWindow time.Duration
-		idem       map[string]idemEntry
-		idemQ      []idemOrder
-		idemHead   int
-		frames     frameCache
-		subs       []*subscriber
-		subIdx     map[*subscriber]int
-		subCount   atomic.Int32
+		isCmd    bool
+		frames   frameCache
+		subs     []*subscriber
+		subIdx   map[*subscriber]int
+		subCount atomic.Int32
 	}
 	sessionActor struct {
 		mu               sync.Mutex
@@ -127,6 +115,7 @@ type (
 		memStore         *hotwindow.MemoryStorage
 		activeRuns       *sync.Map
 		sessionID        string
+		idemWindow       time.Duration
 		meta             model.SessionMeta
 		events, commands feed
 		queue            []*runWaiter
@@ -212,9 +201,8 @@ func (b *Broker) registerActor(meta model.SessionMeta) (*sessionActor, error) {
 		return existing, nil
 	}
 	a := &sessionActor{
-		store: b.store, memStore: b.memStore, activeRuns: &b.activeRuns, sessionID: meta.SessionID, meta: meta, closed: b.doneCh,
-		events:   feed{idemWindow: b.cfg.IdempotencyWindow},
-		commands: feed{isCmd: true, idemWindow: b.cfg.IdempotencyWindow},
+		store: b.store, memStore: b.memStore, activeRuns: &b.activeRuns, sessionID: meta.SessionID,
+		idemWindow: b.cfg.IdempotencyWindow, meta: meta, closed: b.doneCh, commands: feed{isCmd: true},
 	}
 	a.pins.Store(1)
 	a.touch()
@@ -408,28 +396,6 @@ func (f *feed) dropLocked(sub *subscriber, err error) {
 	close(sub.live)
 }
 
-func (f *feed) rememberIdem(key string, seq uint64, now time.Time) {
-	if f.idem == nil {
-		f.idem = make(map[string]idemEntry)
-	}
-	for f.idemHead < len(f.idemQ) && !now.Before(f.idemQ[f.idemHead].expiresAt) {
-		old := f.idemQ[f.idemHead]
-		f.idemQ[f.idemHead] = idemOrder{}
-		f.idemHead++
-		if cur, ok := f.idem[old.key]; ok && cur.expiresAt.Equal(old.expiresAt) {
-			delete(f.idem, old.key)
-		}
-	}
-	if f.idemHead > 0 && f.idemHead*2 >= len(f.idemQ) {
-		n := copy(f.idemQ, f.idemQ[f.idemHead:])
-		clear(f.idemQ[n:])
-		f.idemQ, f.idemHead = f.idemQ[:n], 0
-	}
-	exp := now.Add(f.idemWindow)
-	f.idem[key] = idemEntry{seq: seq, expiresAt: exp}
-	f.idemQ = append(f.idemQ, idemOrder{key: key, expiresAt: exp})
-}
-
 func (a *sessionActor) touch() { a.lastActiveNano.Store(time.Now().UnixNano()) }
 func (a *sessionActor) unpin() { a.touch(); a.pins.Add(-1) }
 func (a *sessionActor) tryPin() bool {
@@ -450,15 +416,22 @@ func (a *sessionActor) feed(isCmd bool) *feed {
 	return &a.events
 }
 
-func (a *sessionActor) commitLocked(ctx context.Context, f *feed, e model.Entry) (model.Event, error) {
+func (a *sessionActor) entryOf(req model.PublishRequest) model.Entry {
+	return model.Entry{
+		Type: req.Type, RunID: req.RunID, InterruptID: req.InterruptID, RunPolicy: req.RunPolicy,
+		Payload: req.Payload, IdempotencyKey: req.IdempotencyKey, IdempotencyTTL: a.idemWindow,
+	}
+}
+
+func (a *sessionActor) commitLocked(ctx context.Context, f *feed, e model.Entry) (model.PublishResult, error) {
 	wasActive := a.meta.ActiveRunStartSeq != 0
 	commit := a.store.Append
 	if f.isCmd {
 		commit = a.store.AppendCommand
 	}
-	evs, meta, err := commit(ctx, a.sessionID, e)
+	res, evs, meta, err := commit(ctx, a.sessionID, e)
 	if err != nil {
-		return model.Event{}, err
+		return model.PublishResult{}, err
 	}
 	a.meta = meta
 	if isActive := meta.ActiveRunStartSeq != 0; isActive != wasActive && a.activeRuns != nil {
@@ -479,23 +452,7 @@ func (a *sessionActor) commitLocked(ctx context.Context, f *feed, e model.Entry)
 		}
 	}
 	a.startQueuedLocked()
-	return evs[len(evs)-1], nil
-}
-
-func (a *sessionActor) publishLocked(ctx context.Context, f *feed, req model.PublishRequest, now time.Time) (model.PublishResult, error) {
-	if req.IdempotencyKey != "" {
-		if e, ok := f.idem[req.IdempotencyKey]; ok && now.Before(e.expiresAt) {
-			return model.PublishResult{Epoch: a.meta.Epoch, Seq: e.seq, Deduplicated: true}, nil
-		}
-	}
-	ev, err := a.commitLocked(ctx, f, model.Entry{Type: req.Type, RunID: req.RunID, InterruptID: req.InterruptID, RunPolicy: req.RunPolicy, Payload: req.Payload})
-	if err != nil {
-		return model.PublishResult{}, err
-	}
-	if req.IdempotencyKey != "" {
-		f.rememberIdem(req.IdempotencyKey, ev.Seq, now)
-	}
-	return model.PublishResult{Epoch: ev.Epoch, Seq: ev.Seq}, nil
+	return res, nil
 }
 
 func (a *sessionActor) enqueueLocked(ctx context.Context, req model.PublishRequest) (*runWaiter, error) {
@@ -524,7 +481,7 @@ func (a *sessionActor) startQueuedLocked() {
 			w.done <- turnOutcome{err: err}
 			continue
 		}
-		res, err := a.publishLocked(w.ctx, &a.events, w.req, time.Now())
+		res, err := a.commitLocked(w.ctx, &a.events, a.entryOf(w.req))
 		w.done <- turnOutcome{res: res, err: err}
 	}
 }
@@ -538,7 +495,7 @@ func (a *sessionActor) sealIfExpiredLocked(now time.Time, idleTimeout time.Durat
 		deadline, reason = a.meta.Lease.ExpiresAt, workerLostPayload
 	}
 	if !now.Before(deadline) {
-		_, _ = a.commitLocked(context.Background(), &a.events, model.Entry{Type: model.TypeRunFailed, Payload: reason})
+		_, _ = a.commitLocked(context.Background(), &a.events, model.Entry{Type: model.TypeRunFailed, RunID: a.meta.ActiveRunID, Payload: reason})
 	}
 }
 
@@ -615,11 +572,7 @@ func (b *Broker) publishOrEnqueue(ctx context.Context, a *sessionActor, f *feed,
 	if err := b.checkOpen(ctx); err != nil {
 		return model.PublishResult{}, nil, err
 	}
-	var now time.Time
-	if req.IdempotencyKey != "" {
-		now = time.Now()
-	}
-	res, err := a.publishLocked(ctx, f, req, now)
+	res, err := a.commitLocked(ctx, f, a.entryOf(req))
 	if req.RunPolicy != model.RunPolicyEnqueue || !errors.Is(err, ErrActiveRunExists) {
 		return res, nil, err
 	}

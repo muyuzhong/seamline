@@ -31,33 +31,44 @@ const (
 	DefaultMaxHistoryBytes   = 8 << 20
 	DefaultMaxActiveRunBytes = 16 << 20
 	DefaultMetaTTL           = 24 * time.Hour
+	DefaultIdempotencyWindow = 5 * time.Minute
 	eventOverheadBytes       = 64
 	minLogCap                = 16
 )
 
 type (
 	Retention struct {
-		HistoryTTL, MetaTTL                time.Duration
-		MaxHistoryBytes, MaxActiveRunBytes int64
+		HistoryTTL, MetaTTL, IdempotencyWindow time.Duration
+		MaxHistoryBytes, MaxActiveRunBytes     int64
 	}
 	Option  func(*MemoryStorage)
 	Storage interface {
 		EnsureStream(ctx context.Context, sessionID string) (model.SessionMeta, error)
 		Stream(ctx context.Context, sessionID string) (model.SessionMeta, bool, error)
-		Append(ctx context.Context, sessionID string, e model.Entry) ([]model.Event, model.SessionMeta, error)
+		Append(ctx context.Context, sessionID string, e model.Entry) (model.PublishResult, []model.Event, model.SessionMeta, error)
 		ReadAfter(ctx context.Context, sessionID string, afterSeq uint64) ([]model.Event, model.SessionMeta, error)
-		AppendCommand(ctx context.Context, sessionID string, e model.Entry) ([]model.Event, model.SessionMeta, error)
+		AppendCommand(ctx context.Context, sessionID string, e model.Entry) (model.PublishResult, []model.Event, model.SessionMeta, error)
 		ReadCommandsAfter(ctx context.Context, sessionID string, afterSeq uint64) ([]model.Event, model.SessionMeta, error)
 		RenewLease(ctx context.Context, sessionID, runID string, ttl time.Duration) (model.SessionMeta, error)
 		Touch(ctx context.Context, sessionIDs ...string) error
 		Sweep(ctx context.Context) error
 		List(ctx context.Context) ([]model.SessionMeta, error)
 	}
+	idemEntry struct {
+		seq       uint64
+		expiresAt time.Time
+	}
+	idemOrder struct {
+		key       string
+		expiresAt time.Time
+	}
 	orderedLog struct {
-		top         uint64
-		buf         []model.Event // length is 0 or a power of 2
-		head, count int
-		bytes       int64
+		top                   uint64
+		buf                   []model.Event // length is 0 or a power of 2
+		head, count, idemHead int
+		bytes                 int64
+		idem                  map[string]idemEntry
+		idemQ                 []idemOrder
 	}
 	stream struct {
 		mu                              sync.RWMutex
@@ -93,6 +104,7 @@ func (r Retention) normalized() Retention {
 	return Retention{
 		HistoryTTL: posOr(r.HistoryTTL, DefaultHistoryTTL), MaxHistoryBytes: posOr(r.MaxHistoryBytes, DefaultMaxHistoryBytes),
 		MaxActiveRunBytes: posOr(r.MaxActiveRunBytes, DefaultMaxActiveRunBytes), MetaTTL: posOr(r.MetaTTL, DefaultMetaTTL),
+		IdempotencyWindow: posOr(r.IdempotencyWindow, DefaultIdempotencyWindow),
 	}
 }
 
@@ -165,6 +177,46 @@ func (l *orderedLog) slicesAfter(seq uint64) ([]model.Event, []model.Event) {
 	return l.buf[start : start+firstPart], l.buf[:n-firstPart]
 }
 
+func (l *orderedLog) lookupIdem(key string, now time.Time) (uint64, bool) {
+	if key == "" {
+		return 0, false
+	}
+	e, ok := l.idem[key]
+	if !ok || !now.Before(e.expiresAt) {
+		return 0, false
+	}
+	return e.seq, true
+}
+
+func (l *orderedLog) pruneIdem(now time.Time) {
+	for l.idemHead < len(l.idemQ) && !now.Before(l.idemQ[l.idemHead].expiresAt) {
+		old := l.idemQ[l.idemHead]
+		l.idemQ[l.idemHead] = idemOrder{}
+		l.idemHead++
+		if cur, ok := l.idem[old.key]; ok && cur.expiresAt.Equal(old.expiresAt) {
+			delete(l.idem, old.key)
+		}
+	}
+	if l.idemHead > 0 && l.idemHead*2 >= len(l.idemQ) {
+		n := copy(l.idemQ, l.idemQ[l.idemHead:])
+		clear(l.idemQ[n:])
+		l.idemQ, l.idemHead = l.idemQ[:n], 0
+	}
+}
+
+func (l *orderedLog) rememberIdem(key string, seq uint64, now time.Time, ttl time.Duration) {
+	if key == "" {
+		return
+	}
+	if l.idem == nil {
+		l.idem = make(map[string]idemEntry)
+	}
+	l.pruneIdem(now)
+	exp := now.Add(ttl)
+	l.idem[key] = idemEntry{seq: seq, expiresAt: exp}
+	l.idemQ = append(l.idemQ, idemOrder{key: key, expiresAt: exp})
+}
+
 func (s *stream) meta(id string) model.SessionMeta {
 	state := s.state
 	if len(s.pending) > 0 {
@@ -191,35 +243,62 @@ func (s *stream) target(runID string) error {
 	return nil
 }
 
-func (s *stream) append(e model.Entry, now time.Time) ([]model.Event, error) {
+func (s *stream) validateRunStart(e model.Entry) error {
+	if s.runStart == 0 {
+		return nil
+	}
+	if e.RunPolicy != model.RunPolicyInterrupt || e.RunID == s.runID {
+		return ErrActiveRunExists
+	}
+	if s.runID == "" {
+		return ErrRunNotInterruptible
+	}
+	if sizeOf(e.Type, e.RunID, e.InterruptID, e.Payload) > s.limits.MaxActiveRunBytes {
+		return ErrActiveRunQuotaExceeded
+	}
+	return nil
+}
+
+func (s *stream) validateAppend(e model.Entry) error {
+	if e.Type == model.TypeRunStarted {
+		return s.validateRunStart(e)
+	}
+	if s.runStart == 0 {
+		if e.RunID != "" || model.IsLifecycleEvent(e.Type) {
+			return ErrNoActiveRun
+		}
+		return nil
+	}
+	if e.RunID != s.runID {
+		return ErrRunMismatch
+	}
+	return nil
+}
+
+func (s *stream) append(e model.Entry, now time.Time) (model.PublishResult, []model.Event, error) {
+	if seq, ok := s.events.lookupIdem(e.IdempotencyKey, now); ok {
+		s.touchedAt = now
+		return model.PublishResult{Epoch: s.epoch, Seq: seq, Deduplicated: true}, nil, nil
+	}
+	if err := s.validateAppend(e); err != nil {
+		return model.PublishResult{}, nil, err
+	}
+	ttl := posOr(e.IdempotencyTTL, s.limits.IdempotencyWindow)
 	if e.Type == model.TypeRunStarted && s.runStart != 0 {
-		if e.RunPolicy != model.RunPolicyInterrupt || e.RunID == s.runID {
-			return nil, ErrActiveRunExists
-		}
-		if s.runID == "" {
-			return nil, ErrRunNotInterruptible
-		}
-		if sizeOf(e.Type, e.RunID, e.InterruptID, e.Payload) > s.limits.MaxActiveRunBytes {
-			return nil, ErrActiveRunQuotaExceeded
-		}
 		ended, _ := s.commit(model.Entry{Type: model.TypeRunInterrupted, RunID: s.runID, Payload: preemptedPayload}, now)
 		started, _ := s.commit(e, now)
-		return []model.Event{ended, started}, nil
-	}
-	if e.Type != model.TypeRunStarted && e.RunID != "" {
-		if err := s.target(e.RunID); err != nil {
-			return nil, err
-		}
+		s.events.rememberIdem(e.IdempotencyKey, started.Seq, now, ttl)
+		return model.PublishResult{Epoch: s.epoch, Seq: started.Seq}, []model.Event{ended, started}, nil
 	}
 	ev, err := s.commit(e, now)
 	if err != nil {
-		return nil, err
+		return model.PublishResult{}, nil, err
 	}
-	return []model.Event{ev}, nil
+	s.events.rememberIdem(e.IdempotencyKey, ev.Seq, now, ttl)
+	return model.PublishResult{Epoch: s.epoch, Seq: ev.Seq}, []model.Event{ev}, nil
 }
 
 func (s *stream) commit(e model.Entry, now time.Time) (model.Event, error) {
-	fenced := e.RunID != ""
 	if s.runStart != 0 {
 		e.RunID = s.runID
 	}
@@ -242,7 +321,7 @@ func (s *stream) commit(e model.Entry, now time.Time) (model.Event, error) {
 		if ev.Type == model.TypeApprovalRequested && !slices.Contains(s.pending, ev.InterruptID) {
 			s.pending = append(s.pending, ev.InterruptID)
 		}
-		if fenced && !s.leaseUntil.IsZero() {
+		if !s.leaseUntil.IsZero() {
 			s.leaseUntil = now.Add(s.lease)
 		}
 	}
@@ -251,30 +330,37 @@ func (s *stream) commit(e model.Entry, now time.Time) (model.Event, error) {
 	return ev, nil
 }
 
-func (s *stream) appendCommand(e model.Entry, now time.Time) ([]model.Event, error) {
+func (s *stream) appendCommand(e model.Entry, now time.Time) (model.PublishResult, []model.Event, error) {
+	if seq, ok := s.commands.lookupIdem(e.IdempotencyKey, now); ok {
+		s.touchedAt = now
+		return model.PublishResult{Epoch: s.epoch, Seq: seq, Deduplicated: true}, nil, nil
+	}
 	if err := s.target(e.RunID); err != nil {
-		return nil, err
+		return model.PublishResult{}, nil, err
 	}
 	if e.Type == model.TypeApprovalResolved && !slices.Contains(s.pending, e.InterruptID) {
-		return nil, ErrApprovalNotPending
+		return model.PublishResult{}, nil, ErrApprovalNotPending
 	}
 	e.RunID = s.runID
 	if e.Type != model.TypeCancel && e.Type != model.TypeApprovalResolved &&
 		s.runBytes+s.commands.bytes+sizeOf(e.Type, e.RunID, e.InterruptID, e.Payload) > s.limits.MaxActiveRunBytes {
-		return nil, ErrActiveRunQuotaExceeded
+		return model.PublishResult{}, nil, ErrActiveRunQuotaExceeded
 	}
 	ev := s.commands.push(s.epoch, e, now)
 	if ev.Type == model.TypeApprovalResolved {
 		s.pending = slices.DeleteFunc(s.pending, func(id string) bool { return id == ev.InterruptID })
 	}
+	s.commands.rememberIdem(e.IdempotencyKey, ev.Seq, now, posOr(e.IdempotencyTTL, s.limits.IdempotencyWindow))
 	s.touchedAt = now
-	return []model.Event{ev}, nil
+	return model.PublishResult{Epoch: s.epoch, Seq: ev.Seq}, []model.Event{ev}, nil
 }
 
 func (s *stream) evict(now time.Time) {
 	for s.events.count > 0 && s.evictable(&s.events.buf[s.events.head], now) {
 		s.events.shift()
 	}
+	s.events.pruneIdem(now)
+	s.commands.pruneIdem(now)
 }
 
 func (s *stream) evictable(ev *model.Event, now time.Time) bool {
@@ -391,30 +477,30 @@ func (m *MemoryStorage) Stream(ctx context.Context, id string) (model.SessionMet
 	return s.meta(id), true, nil
 }
 
-func (m *MemoryStorage) Append(ctx context.Context, id string, e model.Entry) ([]model.Event, model.SessionMeta, error) {
+func (m *MemoryStorage) Append(ctx context.Context, id string, e model.Entry) (model.PublishResult, []model.Event, model.SessionMeta, error) {
 	s, err := m.lockStream(ctx, id)
 	if err != nil {
-		return nil, model.SessionMeta{}, err
+		return model.PublishResult{}, nil, model.SessionMeta{}, err
 	}
 	defer s.mu.Unlock()
-	evs, err := s.append(e, m.clock())
+	res, evs, err := s.append(e, m.clock())
 	if err != nil {
-		return nil, model.SessionMeta{}, err
+		return model.PublishResult{}, nil, model.SessionMeta{}, err
 	}
-	return evs, s.meta(id), nil
+	return res, evs, s.meta(id), nil
 }
 
-func (m *MemoryStorage) AppendCommand(ctx context.Context, id string, e model.Entry) ([]model.Event, model.SessionMeta, error) {
+func (m *MemoryStorage) AppendCommand(ctx context.Context, id string, e model.Entry) (model.PublishResult, []model.Event, model.SessionMeta, error) {
 	s, err := m.lockStream(ctx, id)
 	if err != nil {
-		return nil, model.SessionMeta{}, err
+		return model.PublishResult{}, nil, model.SessionMeta{}, err
 	}
 	defer s.mu.Unlock()
-	evs, err := s.appendCommand(e, m.clock())
+	res, evs, err := s.appendCommand(e, m.clock())
 	if err != nil {
-		return nil, model.SessionMeta{}, err
+		return model.PublishResult{}, nil, model.SessionMeta{}, err
 	}
-	return evs, s.meta(id), nil
+	return res, evs, s.meta(id), nil
 }
 
 func (m *MemoryStorage) RenewLease(ctx context.Context, id, runID string, ttl time.Duration) (model.SessionMeta, error) {
@@ -423,8 +509,11 @@ func (m *MemoryStorage) RenewLease(ctx context.Context, id, runID string, ttl ti
 		return model.SessionMeta{}, err
 	}
 	defer s.mu.Unlock()
-	if err := s.target(runID); err != nil {
-		return model.SessionMeta{}, err
+	if s.runStart == 0 {
+		return model.SessionMeta{}, ErrNoActiveRun
+	}
+	if runID == "" || runID != s.runID {
+		return model.SessionMeta{}, ErrRunMismatch
 	}
 	now := m.clock()
 	s.lease, s.leaseUntil, s.touchedAt = ttl, now.Add(ttl), now

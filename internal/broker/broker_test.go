@@ -510,7 +510,7 @@ func TestStorageIsAuthoritativeForReads(t *testing.T) {
 	closeBroker(t, b)
 
 	mustPublish(t, b, "auth", ev("msg", ""))
-	if _, _, err := store.Append(ctx, "auth", model.Entry{Type: "external"}); err != nil {
+	if _, _, _, err := store.Append(ctx, "auth", model.Entry{Type: "external"}); err != nil {
 		t.Fatalf("direct store.Append: %v", err)
 	}
 	if meta := mustInspect(t, b, "auth"); meta.LatestSeq != 2 {

@@ -205,7 +205,7 @@ data: {"error":"slow_subscriber"}
 | `POST /v1/sessions` | 可选 `{"session_id":"..."}` | `201` `SessionMeta`（省略时自动生成 ID）。 |
 | `GET /v1/sessions` | — | `200` 会话快照列表 `[{meta, subscriber_count}]`。 |
 | `GET /v1/sessions/{id}` | — | `200` 单个会话快照，不存在返回 `404 not_found`。 |
-| `POST /v1/sessions/{id}/events` | `{"type","run_id?","interrupt_id?","run_policy?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}`。`run_policy` 仅用于 `run_started`：`reject`（默认）、`interrupt` 或 `enqueue`（后两者必填 `run_id`）；`approval_requested` 必填 `interrupt_id`。 |
+| `POST /v1/sessions/{id}/events` | `{"type","run_id?","interrupt_id?","run_policy?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}`。`run_policy` 仅用于 `run_started`：`reject`（默认）、`interrupt` 或 `enqueue`（后两者必填 `run_id`）；活跃轮带 `run_id` 时后续事件须携带匹配 `run_id`，终态事件与 `approval_requested`（必填 `interrupt_id`）要求存在活跃轮。 |
 | `GET /v1/sessions/{id}/stream` | `Last-Event-ID` 或 `?after_seq=<epoch>:<seq>` | `200` `text/event-stream` 可续传事件流。 |
 | `POST /v1/sessions/{id}/commands` | `{"type","run_id?","interrupt_id?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}`（命令序号）。要求存在活跃轮；`cancel` 与 `approval_resolved` 豁免 `MaxActiveRunBytes` 配额。 |
 | `GET /v1/sessions/{id}/commands/stream` | `Last-Event-ID` 或 `?after_seq=<epoch>:<seq>` | `200` `text/event-stream` 当前活跃轮命令流（轮结束清空命令，保留序号计数器）。 |

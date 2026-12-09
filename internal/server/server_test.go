@@ -571,15 +571,15 @@ type refusalSignal struct {
 	refused chan string
 }
 
-func (s *refusalSignal) Append(ctx context.Context, id string, e model.Entry) ([]model.Event, model.SessionMeta, error) {
-	evs, meta, err := s.MemoryStorage.Append(ctx, id, e)
+func (s *refusalSignal) Append(ctx context.Context, id string, e model.Entry) (model.PublishResult, []model.Event, model.SessionMeta, error) {
+	res, evs, meta, err := s.MemoryStorage.Append(ctx, id, e)
 	if errors.Is(err, hotwindow.ErrActiveRunExists) {
 		select {
 		case s.refused <- e.RunID:
 		default:
 		}
 	}
-	return evs, meta, err
+	return res, evs, meta, err
 }
 
 func waitFor[T comparable](t *testing.T, ch <-chan T, want T) {
@@ -884,8 +884,8 @@ type canceledErrStore struct {
 	*hotwindow.MemoryStorage
 }
 
-func (s *canceledErrStore) Append(_ context.Context, _ string, _ model.Entry) ([]model.Event, model.SessionMeta, error) {
-	return nil, model.SessionMeta{}, fmt.Errorf("upstream aborted: %w", context.Canceled)
+func (s *canceledErrStore) Append(_ context.Context, _ string, _ model.Entry) (model.PublishResult, []model.Event, model.SessionMeta, error) {
+	return model.PublishResult{}, nil, model.SessionMeta{}, fmt.Errorf("upstream aborted: %w", context.Canceled)
 }
 
 func TestWrappedContextCanceledWritesErrorStatus(t *testing.T) {
