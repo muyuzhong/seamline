@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -58,27 +59,108 @@ func payloadText(t *testing.T, e model.Event) string {
 	return p.Text
 }
 
-func recv(t *testing.T, sub *Subscription, timeout time.Duration) model.Delivery {
-	t.Helper()
-	select {
-	case d, ok := <-sub.Events:
-		if !ok {
-			t.Fatalf("subscription closed unexpectedly (err=%v)", sub.Err())
+type delivery struct {
+	reset *model.CursorReset
+	event model.Event
+}
+
+type testSub struct {
+	*Stream
+	queue []delivery
+	err   error
+}
+
+func subscribe(ctx context.Context, b *Broker, id string, after model.Cursor) (*testSub, error) {
+	st, err := b.OpenStream(ctx, id, after)
+	if err != nil {
+		return nil, err
+	}
+	return &testSub{Stream: st}, nil
+}
+
+func subscribeCommands(ctx context.Context, b *Broker, id string, after model.Cursor) (*testSub, error) {
+	st, err := b.OpenCommandStream(ctx, id, after)
+	if err != nil {
+		return nil, err
+	}
+	return &testSub{Stream: st}, nil
+}
+
+func decodeEvent(raw model.RawEvent) model.Event {
+	var e model.Event
+	_ = json.Unmarshal(raw.JSON, &e)
+	return e
+}
+
+func (s *testSub) next(ctx context.Context) (delivery, bool) {
+	for len(s.queue) == 0 && s.err == nil {
+		reset, evs, wait, err := s.Next(ctx)
+		if reset != nil {
+			s.queue = append(s.queue, delivery{reset: reset})
 		}
-		return d
-	case <-time.After(timeout):
-		t.Fatalf("timed out after %v waiting for a delivery", timeout)
-		return model.Delivery{}
+		for _, raw := range evs {
+			s.queue = append(s.queue, delivery{event: decodeEvent(raw)})
+		}
+		if s.err = err; len(s.queue) > 0 || wait == nil {
+			continue
+		}
+		select {
+		case <-wait:
+		case <-s.Done():
+		case <-ctx.Done():
+			s.err = ctx.Err()
+		}
+	}
+	if len(s.queue) == 0 {
+		return delivery{}, false
+	}
+	d := s.queue[0]
+	s.queue = s.queue[1:]
+	return d, true
+}
+
+func recv(t *testing.T, sub *testSub, timeout time.Duration) delivery {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	d, ok := sub.next(ctx)
+	if !ok {
+		t.Fatalf("stream ended unexpectedly: %v", sub.err)
+	}
+	return d
+}
+
+func recvEvent(t *testing.T, sub *testSub) model.Event {
+	t.Helper()
+	d := recv(t, sub, 2*time.Second)
+	if d.reset != nil {
+		t.Fatalf("expected an event, got cursor reset %+v", d.reset)
+	}
+	return d.event
+}
+
+func readAvailable(ctx context.Context, st *Stream) (*model.CursorReset, []model.Event, error) {
+	var reset *model.CursorReset
+	var out []model.Event
+	for {
+		r, evs, wait, err := st.Next(ctx)
+		reset = cmp.Or(reset, r)
+		for _, raw := range evs {
+			out = append(out, decodeEvent(raw))
+		}
+		if err != nil || wait != nil {
+			return reset, out, err
+		}
 	}
 }
 
-func recvEvent(t *testing.T, sub *Subscription) model.Event {
-	t.Helper()
-	d := recv(t, sub, 2*time.Second)
-	if d.Kind != model.DeliveryEvent {
-		t.Fatalf("expected an event delivery, got %+v (reset=%+v)", d, d.Reset)
+func readLog(ctx context.Context, s hotwindow.Storage, id string, commands bool, after uint64) ([]model.Event, error) {
+	_, raws, _, err := s.Read(ctx, id, commands, after, 1<<20, nil)
+	out := make([]model.Event, len(raws))
+	for i, raw := range raws {
+		out[i] = decodeEvent(raw)
 	}
-	return d.Event
+	return out, err
 }
 
 func mustPublish(t *testing.T, b *Broker, sessionID string, req model.PublishRequest) model.PublishResult {
@@ -142,7 +224,7 @@ type flakyStore struct {
 	releaseAppend chan struct{}
 }
 
-func (f *flakyStore) Append(ctx context.Context, id string, e model.Entry) (model.PublishResult, []model.Event, model.SessionMeta, error) {
+func (f *flakyStore) Append(ctx context.Context, id string, e model.Entry) (model.PublishResult, model.SessionMeta, error) {
 	if f.slowSessionID != "" && id == f.slowSessionID {
 		select {
 		case f.enteredAppend <- struct{}{}:
@@ -151,7 +233,7 @@ func (f *flakyStore) Append(ctx context.Context, id string, e model.Entry) (mode
 		<-f.releaseAppend
 	}
 	if f.failNextAppend.CompareAndSwap(true, false) {
-		return model.PublishResult{}, nil, model.SessionMeta{}, errInjectedStorage
+		return model.PublishResult{}, model.SessionMeta{}, errInjectedStorage
 	}
 	return f.MemoryStorage.Append(ctx, id, e)
 }

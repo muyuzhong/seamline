@@ -23,31 +23,32 @@ func TestPublishAssignsSeqAndFansOutOpaquePayload(t *testing.T) {
 		t.Fatalf("expected a 12-char random instance id, got %q", b.InstanceID())
 	}
 
-	sub, err := b.Subscribe(ctx, "opaque", model.Cursor{})
+	sub, err := subscribe(ctx, b, "opaque", model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer sub.Cancel()
+	defer sub.Close()
 
-	payloads := []string{
-		`{"b": [1, {"c": "x"}],   "a": 1}`,
-		`"half a JSON argument: {\"query\": \"sea"`,
-		"",
+	payloads := []struct{ in, want string }{
+		{`{"b": [1, {"c": "x"}],   "a": 1}`, `{"b": [1, {"c": "x"}],   "a": 1}`},
+		{`"half a JSON argument: {\"query\": \"sea"`, `"half a JSON argument: {\"query\": \"sea"`},
+		{"{\n  \"a\": 1\n}", `{"a":1}`},
+		{"", ""},
 	}
 	for i, p := range payloads {
-		res := mustPublish(t, b, "opaque", ev(fmt.Sprintf("type-%d", i), p))
+		res := mustPublish(t, b, "opaque", ev(fmt.Sprintf("type-%d", i), p.in))
 		if res.Epoch != "ep-1" || res.Seq != uint64(i+1) || res.Deduplicated {
 			t.Fatalf("publish %d: %+v", i, res)
 		}
 	}
 	for i, p := range payloads {
 		got := recvEvent(t, sub)
-		if got.Seq != uint64(i+1) || got.Epoch != "ep-1" || got.Type != fmt.Sprintf("type-%d", i) || string(got.Payload) != p {
-			t.Fatalf("event %d delivered as %+v (payload %q), want payload bytes %q unchanged", i, got, got.Payload, p)
+		if got.Seq != uint64(i+1) || got.Epoch != "ep-1" || got.Type != fmt.Sprintf("type-%d", i) || string(got.Payload) != p.want {
+			t.Fatalf("event %d delivered as %+v (payload %q), want %q: bytes verbatim unless a line break forces compaction", i, got, got.Payload, p.want)
 		}
 	}
-	stored, _, err := store.ReadAfter(ctx, "opaque", 0)
-	if err != nil || len(stored) != 3 || string(stored[0].Payload) != payloads[0] {
+	stored, err := readLog(ctx, store, "opaque", false, 0)
+	if err != nil || len(stored) != len(payloads) || string(stored[0].Payload) != payloads[0].want {
 		t.Fatalf("stored events: %+v err=%v", stored, err)
 	}
 }
@@ -73,7 +74,7 @@ func TestPublishValidation(t *testing.T) {
 			t.Fatalf("%s: want %v, got %v", tc.name, tc.want, err)
 		}
 	}
-	if _, err := b.Subscribe(ctx, "", model.Cursor{}); !errors.Is(err, ErrInvalidInput) {
+	if _, err := subscribe(ctx, b, "", model.Cursor{}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("Subscribe with empty session: want ErrInvalidInput, got %v", err)
 	}
 	if res := mustPublish(t, b, "s", ev("x", `"`+strings.Repeat("x", 62)+`"`)); res.Seq != 1 {
@@ -87,11 +88,11 @@ func TestAppendFailureLeavesNoTrace(t *testing.T) {
 	b := New(st, Config{})
 	closeBroker(t, b)
 
-	sub, err := b.Subscribe(ctx, "s", model.Cursor{})
+	sub, err := subscribe(ctx, b, "s", model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer sub.Cancel()
+	defer sub.Close()
 
 	mustPublish(t, b, "s", ev(model.TypeRunStarted, ""))
 	st.failNextAppend.Store(true)
@@ -121,24 +122,24 @@ type subscriberClient struct {
 	texts map[uint64]string
 }
 
-func (c *subscriberClient) apply(t *testing.T, d model.Delivery) {
+func (c *subscriberClient) apply(t *testing.T, d delivery) {
 	t.Helper()
-	if d.Kind != model.DeliveryEvent {
-		t.Errorf("unexpected delivery %+v", d)
+	if d.reset != nil {
+		t.Errorf("unexpected cursor reset %+v", d.reset)
 		return
 	}
-	if d.Event.Seq != c.seq+1 {
-		t.Errorf("got seq %d after %d (gap or duplicate)", d.Event.Seq, c.seq)
+	if d.event.Seq != c.seq+1 {
+		t.Errorf("got seq %d after %d (gap or duplicate)", d.event.Seq, c.seq)
 		return
 	}
-	c.epoch, c.seq = d.Event.Epoch, d.Event.Seq
-	c.texts[d.Event.Seq] = string(d.Event.Payload)
+	c.epoch, c.seq = d.event.Epoch, d.event.Seq
+	c.texts[d.event.Seq] = string(d.event.Payload)
 }
 
 func Test50ConcurrentSubscribersZeroGapZeroDuplicate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	b := New(hotwindow.NewMemoryStorage(), Config{SubscriberBufferSize: 1024})
+	b := New(hotwindow.NewMemoryStorage(), Config{})
 	closeBroker(t, b)
 	const sid = "concurrent-50"
 
@@ -198,7 +199,7 @@ func runConcurrentSubscriber(ctx context.Context, t *testing.T, b *Broker, sid s
 		drops = 2
 	}
 	for c.seq < total {
-		sub, err := b.Subscribe(ctx, sid, model.Cursor{Epoch: c.epoch, Seq: c.seq})
+		sub, err := subscribe(ctx, b, sid, model.Cursor{Epoch: c.epoch, Seq: c.seq})
 		if idx < 10 && c.seq == 0 {
 			ready.Done()
 		}
@@ -208,10 +209,10 @@ func runConcurrentSubscriber(ctx context.Context, t *testing.T, b *Broker, sid s
 		}
 		dropAfter := rng.Intn(60) + 10
 		for n := 0; c.seq < total; n++ {
-			d, ok := nextOrDone(ctx, sub)
+			d, ok := sub.next(ctx)
 			if !ok {
-				t.Errorf("sub %d ended at seq %d (err=%v)", idx, c.seq, sub.Err())
-				sub.Cancel()
+				t.Errorf("sub %d ended at seq %d (err=%v)", idx, c.seq, sub.err)
+				sub.Close()
 				return nil
 			}
 			c.apply(t, d)
@@ -220,77 +221,48 @@ func runConcurrentSubscriber(ctx context.Context, t *testing.T, b *Broker, sid s
 				break
 			}
 		}
-		sub.Cancel()
+		sub.Close()
 	}
 	return c
 }
 
-func nextOrDone(ctx context.Context, sub *Subscription) (model.Delivery, bool) {
-	select {
-	case d, ok := <-sub.Events:
-		return d, ok
-	case <-ctx.Done():
-		return model.Delivery{}, false
+func TestSlowSubscriberIsNeverEvicted(t *testing.T) {
+	ctx := context.Background()
+	b := New(hotwindow.NewMemoryStorage(), Config{})
+	closeBroker(t, b)
+
+	slow, err := subscribe(ctx, b, "slow", model.Cursor{})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer slow.Close()
+	const burst = 1000
+	for i := 1; i <= burst; i++ {
+		mustPublish(t, b, "slow", ev("assistant_delta", textPayload(fmt.Sprint(i))))
+	}
+	for want := uint64(1); want <= burst; want++ {
+		if got := recvEvent(t, slow); got.Seq != want {
+			t.Fatalf("slow subscriber got seq %d, want %d", got.Seq, want)
+		}
 	}
 }
 
-func TestSlowSubscriberEviction(t *testing.T) {
+func TestStreamBehindRetainedHistoryEndsWithInsufficientState(t *testing.T) {
 	ctx := context.Background()
-	b := New(hotwindow.NewMemoryStorage(), Config{SubscriberBufferSize: 4})
+	size := int64(len(textPayload("x")) + len("msg") + 64)
+	b := New(hotwindow.NewMemoryStorage(hotwindow.WithRetention(hotwindow.Retention{MaxHistoryBytes: 2 * size})), Config{})
 	closeBroker(t, b)
 
-	slow, err := b.Subscribe(ctx, "slow", model.Cursor{})
+	sub, err := subscribe(ctx, b, "behind", model.Cursor{})
 	if err != nil {
-		t.Fatalf("slow Subscribe: %v", err)
+		t.Fatalf("Subscribe: %v", err)
 	}
-	defer slow.Cancel()
-	fast, err := b.Subscribe(ctx, "slow", model.Cursor{})
-	if err != nil {
-		t.Fatalf("fast Subscribe: %v", err)
+	defer sub.Close()
+	for i := 0; i < 5; i++ {
+		mustPublish(t, b, "behind", ev("msg", textPayload("x")))
 	}
-	defer fast.Cancel()
-
-	const burst = 30
-	fastDone := make(chan uint64, 1)
-	go func() {
-		var last uint64
-		for d := range fast.Events {
-			if d.Event.Seq != last+1 {
-				break
-			}
-			if last = d.Event.Seq; last == burst {
-				break
-			}
-		}
-		fastDone <- last
-	}()
-
-	for i := 1; i <= burst; i++ {
-		mustPublish(t, b, "slow", ev("assistant_delta", textPayload(fmt.Sprint(i))))
-		time.Sleep(time.Millisecond)
-	}
-
-	closed := make(chan struct{})
-	go func() {
-		for range slow.Events {
-		}
-		close(closed)
-	}()
-	select {
-	case <-closed:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("slow subscriber was not evicted")
-	}
-	if !errors.Is(slow.Err(), ErrSlowSubscriber) {
-		t.Fatalf("want ErrSlowSubscriber, got %v", slow.Err())
-	}
-	select {
-	case last := <-fastDone:
-		if last != burst {
-			t.Fatalf("fast subscriber stopped at seq %d, want %d in order", last, burst)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("fast subscriber was blocked by the slow one")
+	if d, ok := sub.next(ctx); ok || !errors.Is(sub.err, ErrInsufficientState) {
+		t.Fatalf("a cursor behind the retained history must end the stream: got %+v err=%v", d, sub.err)
 	}
 }
 
@@ -301,11 +273,11 @@ func TestIdleSessionEvictionAndTransparentReload(t *testing.T) {
 
 	mustPublish(t, b, "idle", ev("msg", textPayload("first")))
 	mustPublish(t, b, "idle", ev("msg", textPayload("second")))
-	busy, err := b.Subscribe(ctx, "busy", model.Cursor{})
+	busy, err := subscribe(ctx, b, "busy", model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe busy: %v", err)
 	}
-	defer busy.Cancel()
+	defer busy.Close()
 
 	waitFor(t, "idle actor eviction", func() bool { return b.activeActorCount() == 1 })
 
@@ -319,11 +291,11 @@ func TestIdleSessionEvictionAndTransparentReload(t *testing.T) {
 	if res := mustPublish(t, b, "idle", ev("msg", textPayload("third"))); res.Seq != 3 {
 		t.Fatalf("seq must continue after reload: %+v", res)
 	}
-	sub, err := b.Subscribe(ctx, "idle", model.Cursor{})
+	sub, err := subscribe(ctx, b, "idle", model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer sub.Cancel()
+	defer sub.Close()
 	var got []string
 	for len(got) < 3 {
 		got = append(got, payloadText(t, recvEvent(t, sub)))
@@ -335,7 +307,7 @@ func TestIdleSessionEvictionAndTransparentReload(t *testing.T) {
 
 func TestCreateSessionInspectAndClose(t *testing.T) {
 	ctx := context.Background()
-	b := New(hotwindow.NewMemoryStorage(), Config{SubscriberBufferSize: 8, SweepInterval: 20 * time.Millisecond})
+	b := New(hotwindow.NewMemoryStorage(), Config{SweepInterval: 20 * time.Millisecond})
 
 	auto, err := b.CreateSession(ctx, "")
 	if err != nil || auto.SessionID == "" || auto.Epoch == "" || auto.State != model.StateIdle {
@@ -348,27 +320,21 @@ func TestCreateSessionInspectAndClose(t *testing.T) {
 		t.Fatalf("unknown session: ok=%v err=%v", ok, err)
 	}
 
-	var open []*Subscription
+	var open []*Stream
 	for i := 0; i < 20; i++ {
-		subCtx, subCancel := context.WithCancel(ctx)
-		s, err := b.Subscribe(subCtx, "explicit-1", model.Cursor{})
+		st, err := b.OpenStream(ctx, "explicit-1", model.Cursor{})
 		if err != nil {
-			subCancel()
-			t.Fatalf("Subscribe %d: %v", i, err)
+			t.Fatalf("OpenStream %d: %v", i, err)
 		}
-		switch i % 3 {
-		case 0:
-			subCancel()
-		case 1:
-			s.Cancel()
-			subCancel()
-		default:
-			open = append(open, s)
-			defer subCancel()
+		defer st.Close()
+		if i%3 == 2 {
+			open = append(open, st)
+		} else {
+			st.Close()
 		}
 	}
-	if snap, _, _ := b.Inspect(ctx, "explicit-1"); snap.SubscriberCount == 0 {
-		t.Fatalf("Inspect must report live subscribers")
+	if snap, _, _ := b.Inspect(ctx, "explicit-1"); snap.SubscriberCount != len(open) {
+		t.Fatalf("Inspect must count open streams: got %d, want %d", snap.SubscriberCount, len(open))
 	}
 
 	closed := make(chan error, 1)
@@ -379,22 +345,25 @@ func TestCreateSessionInspectAndClose(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("Close must return once the sweeper and all subscriber pumps exited")
+		t.Fatalf("Close must return once the sweeper exited")
 	}
 	if err := b.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}
-	for _, s := range open {
-		for range s.Events {
+	for _, st := range open {
+		select {
+		case <-st.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Close must wake every open stream")
 		}
-		if !errors.Is(s.Err(), ErrBrokerClosed) {
-			t.Fatalf("want ErrBrokerClosed, got %v", s.Err())
+		if _, _, _, err := st.Next(ctx); !errors.Is(err, ErrBrokerClosed) {
+			t.Fatalf("want ErrBrokerClosed, got %v", err)
 		}
 	}
 	if _, err := b.Publish(ctx, "explicit-1", ev("x", "")); !errors.Is(err, ErrBrokerClosed) {
 		t.Fatalf("Publish after Close: %v", err)
 	}
-	if _, err := b.Subscribe(ctx, "explicit-1", model.Cursor{}); !errors.Is(err, ErrBrokerClosed) {
+	if _, err := subscribe(ctx, b, "explicit-1", model.Cursor{}); !errors.Is(err, ErrBrokerClosed) {
 		t.Fatalf("Subscribe after Close: %v", err)
 	}
 }
@@ -440,15 +409,15 @@ func TestSlowStorageOnSessionADoesNotBlockOtherSessions(t *testing.T) {
 			fast <- err
 			return
 		}
-		sub, err := b.Subscribe(ctx, "fast-B", model.Cursor{})
+		sub, err := subscribe(ctx, b, "fast-B", model.Cursor{})
 		if err != nil {
 			fast <- err
 			return
 		}
-		d := <-sub.Events
-		sub.Cancel()
-		if d.Event.Seq != 1 {
-			fast <- fmt.Errorf("unexpected fast-B seq %d", d.Event.Seq)
+		d, ok := sub.next(ctx)
+		sub.Close()
+		if !ok || d.event.Seq != 1 {
+			fast <- fmt.Errorf("unexpected fast-B delivery %+v (err=%v)", d, sub.err)
 			return
 		}
 		fast <- nil
@@ -489,7 +458,7 @@ func TestCommandSubscriberPreventsIdleEviction(t *testing.T) {
 	b := New(hotwindow.NewMemoryStorage(), Config{IdleSessionTTL: 20 * time.Millisecond, SweepInterval: 5 * time.Millisecond})
 	closeBroker(t, b)
 
-	cmdSub, err := b.SubscribeCommands(ctx, "cmd-only", model.Cursor{})
+	cmdSub, err := subscribeCommands(ctx, b, "cmd-only", model.Cursor{})
 	if err != nil {
 		t.Fatalf("SubscribeCommands: %v", err)
 	}
@@ -499,7 +468,7 @@ func TestCommandSubscriberPreventsIdleEviction(t *testing.T) {
 	if b.activeActorCount() != 1 {
 		t.Fatalf("actor with command subscriber must not be evicted")
 	}
-	cmdSub.Cancel()
+	cmdSub.Close()
 	waitFor(t, "actor evicted after command subscriber leaves", func() bool { return b.activeActorCount() == 0 })
 }
 
@@ -510,7 +479,7 @@ func TestStorageIsAuthoritativeForReads(t *testing.T) {
 	closeBroker(t, b)
 
 	mustPublish(t, b, "auth", ev("msg", ""))
-	if _, _, _, err := store.Append(ctx, "auth", model.Entry{Type: "external"}); err != nil {
+	if _, _, err := store.Append(ctx, "auth", model.Entry{Type: "external"}); err != nil {
 		t.Fatalf("direct store.Append: %v", err)
 	}
 	if meta := mustInspect(t, b, "auth"); meta.LatestSeq != 2 {

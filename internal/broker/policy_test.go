@@ -74,7 +74,7 @@ func stillWaiting(t *testing.T, ch <-chan outcome) {
 	}
 }
 
-func expectEvents(t *testing.T, sub *Subscription, want ...string) {
+func expectEvents(t *testing.T, sub *testSub, want ...string) {
 	t.Helper()
 	for i := 0; i < len(want); i += 2 {
 		if got := recvEvent(t, sub); got.Type != want[i] || got.RunID != want[i+1] {
@@ -83,13 +83,13 @@ func expectEvents(t *testing.T, sub *Subscription, want ...string) {
 	}
 }
 
-func subscribe(t *testing.T, b *Broker, sid string) *Subscription {
+func mustSubscribe(t *testing.T, b *Broker, sid string) *testSub {
 	t.Helper()
-	sub, err := b.Subscribe(context.Background(), sid, model.Cursor{})
+	sub, err := subscribe(context.Background(), b, sid, model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	t.Cleanup(sub.Cancel)
+	t.Cleanup(sub.Close)
 	return sub
 }
 
@@ -130,7 +130,7 @@ func TestInterruptPreemptsTheActiveRun(t *testing.T) {
 	b := New(hotwindow.NewMemoryStorage(), Config{})
 	closeBroker(t, b)
 	const sid = "preempt"
-	sub := subscribe(t, b, sid)
+	sub := mustSubscribe(t, b, sid)
 
 	mustPublish(t, b, sid, startReq("run_a", ""))
 	delta := ev("assistant_delta", textPayload("a"))
@@ -174,7 +174,7 @@ func TestEnqueuedRunsStartInOrderRightAfterTheRunEnds(t *testing.T) {
 	b := New(hotwindow.NewMemoryStorage(), Config{})
 	closeBroker(t, b)
 	const sid = "fifo"
-	sub := subscribe(t, b, sid)
+	sub := mustSubscribe(t, b, sid)
 
 	if res := mustPublish(t, b, sid, startReq("run_a", model.RunPolicyEnqueue)); res.Seq != 1 || queueLen(b, sid) != 0 {
 		t.Fatalf("enqueue without an active run must start at once: %+v queued=%d", res, queueLen(b, sid))
@@ -232,7 +232,7 @@ func TestSealedRunHandsOffToTheQueue(t *testing.T) {
 	b := New(hotwindow.NewMemoryStorage(), Config{ActiveRunIdleTimeout: 100 * time.Millisecond, SweepInterval: 5 * time.Millisecond})
 	closeBroker(t, b)
 	const sid = "sealed"
-	sub := subscribe(t, b, sid)
+	sub := mustSubscribe(t, b, sid)
 
 	mustPublish(t, b, sid, startReq("run_a", ""))
 	next := enqueue(t, ctx, b, sid, startReq("run_b", model.RunPolicyEnqueue))
@@ -270,7 +270,7 @@ func TestEnqueuedCallerThatLeavesFreesItsSlot(t *testing.T) {
 	closed := make(chan error, 1)
 	go func() { closed <- closing.Close() }()
 	<-closing.doneCh
-	if _, err := a.commitLocked(ctx, &a.events, model.Entry{Type: model.TypeRunFinished, RunID: "run_a"}); err != nil {
+	if _, err := a.commitLocked(ctx, false, model.Entry{Type: model.TypeRunFinished, RunID: "run_a"}); err != nil {
 		t.Fatalf("run end during shutdown: %v", err)
 	}
 	a.mu.Unlock()

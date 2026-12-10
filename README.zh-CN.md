@@ -22,7 +22,7 @@
 - **显式断层协议（`cursor_reset`）：** 当游标来自旧纪元、已滑出热窗口或超前于服务端时，首帧显式下发 `event: cursor_reset`，并在同一条连接上紧接着补发保留窗口与实时流，绝不静默丢帧。
 - **有状态会话控制面：** 同一会话同时只允许一轮运行，通过 `run_policy` 支持 `reject`（默认拒绝）、`interrupt`（单次原子提交顶替当前轮）与 `enqueue`（FIFO 排队并在当前轮结束后无缝接棒）；配合可选 `run_id` 栅栏拦截过期 Worker，并提供可续传的反向命令流（`cancel` / `steer` 或自定义命令）。
 - **原子人工审批与 Worker 心跳租约：** 支持按 `interrupt_id` 挂起多个并行审批门禁（`waiting_approval`），多端连点由底层 CAS 保证全局严格放行首次（其余返回 `409 approval_not_pending`）；持心跳租约（`POST /heartbeat`）的 Worker 可无限等待人工审批，一旦崩溃失联则在租约到期后自动封存为 `worker_lost`。
-- **生产级防护开箱即用：** 三层字节配额（`MaxEventBytes`、`MaxActiveRunBytes`、`MaxHistoryBytes`）、`idempotency_key` 重试去重、非阻塞慢消费者踢除，以及静默僵尸轮自动封存。
+- **生产级防护开箱即用：** 三层字节配额（`MaxEventBytes`、`MaxActiveRunBytes`、`MaxHistoryBytes`）、`idempotency_key` 重试去重、拉取式扇出（每个订阅者按游标读取共享日志，慢客户端既不阻塞写入也不拖累其他订阅者），以及静默僵尸轮自动封存。
 
 ---
 
@@ -187,11 +187,12 @@ event: cursor_reset
 data: {"reason":"cursor_expired","requested_epoch":"9f8e7d6c5b4a","requested_seq":1,"current_epoch":"9f8e7d6c5b4a","earliest_seq":2,"latest_seq":57,"active_run_start_seq":2}
 
 event: stream_error
-data: {"error":"slow_subscriber"}
+data: {"error":"insufficient_state"}
 ```
 
 - **业务事件帧**始终携带 `id: <epoch>:<seq>` 且**不写 `event:` 行**（浏览器 `EventSource` 默认作为 `message` 派发），避免生产者自定义 `type` 与控制帧重名。
 - **控制帧**（`cursor_reset` 仅作为首帧出现；`stream_error` 在关闭流前发出）**不带 `id:` 行**，且绝不使用 `event: error`（避免与浏览器 `EventSource` 网络异常事件冲突）。
+- **订阅落后：** 订阅者尚未读到的已结束历史若先被 `HistoryTTL` / `MaxHistoryBytes` 淘汰，会收到 `stream_error` `insufficient_state`；带最后一个 `id` 重连即可拿到 `cursor_reset`。活跃轮始终锁定，因此只会发生在已结束的历史上。
 - **游标解析优先级：** 优先读取 `Last-Event-ID` 请求头，其次读取 `?after_seq=<epoch>:<seq>` 查询参数；均未传时视为全新订阅，直接补发保留窗口且不发 `cursor_reset`。
 - **命令流协议一致：** `GET /v1/sessions/{id}/commands/stream` 复用完全相同的 SSE 帧格式与会话 `epoch`，仅使用独立的命令序号空间。
 
@@ -228,7 +229,6 @@ data: {"error":"slow_subscriber"}
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `--addr` | `:8080` | HTTP 监听地址 |
-| `--sub-buffer` | `128` | 单订阅者实时通道缓冲大小 |
 | `--idle-ttl` | `30m` | 内存空闲会话 Actor 驱逐超时 |
 | `--keepalive` | `15s` | SSE `: keepalive` 保活注释间隔 |
 | `--max-event-bytes` | `262144`（256 KiB） | 单条发布事件的最大载荷字节数 |
@@ -247,8 +247,8 @@ data: {"error":"slow_subscriber"}
 cmd/seamline/         HTTP/SSE 服务入口与优雅关闭
 cmd/simworker/        参考 Agent Worker CLI（幂等重试、心跳租约、命令流、审批门禁、并发策略）
 internal/model/       领域/传输类型与 <epoch>:<seq> 游标解析
-internal/hotwindow/   Storage 接口与按流加锁的环形缓冲 MemoryStorage
-internal/broker/      每会话 Actor、无锁缓存、零缺口补发与帧缓存、FIFO 排队队列、后台清扫器
+internal/hotwindow/   Storage 接口与按流加锁、存放预编码事件并带变更通知的环形缓冲 MemoryStorage
+internal/broker/      每会话 Actor、按游标拉取的订阅流（补发与实时共用一个循环）、FIFO 排队队列、后台清扫器
 internal/server/      REST + W3C SSE 传输层、缓冲池、CORS 与错误映射
 invariants_test.go    可执行架构守卫（go 1.23 零依赖、四层包依赖边界、锁顺序与帧安全静态检查）
 ```

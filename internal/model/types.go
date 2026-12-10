@@ -12,7 +12,6 @@ import (
 type (
 	SessionState string
 	RunPolicy    string
-	DeliveryKind string
 )
 
 const (
@@ -39,9 +38,6 @@ const (
 	ResetEpochMismatch = "epoch_mismatch"
 	ResetCursorExpired = "cursor_expired"
 	ResetCursorAhead   = "cursor_ahead"
-
-	DeliveryEvent       DeliveryKind = "event"
-	DeliveryCursorReset DeliveryKind = "cursor_reset"
 )
 
 var (
@@ -126,10 +122,13 @@ type (
 		LatestSeq         uint64 `json:"latest_seq"`
 		ActiveRunStartSeq uint64 `json:"active_run_start_seq"`
 	}
-	Delivery struct {
-		Kind  DeliveryKind
-		Event Event
-		Reset *CursorReset
+	RawEvent struct {
+		Seq  uint64
+		JSON []byte
+	}
+	Window struct {
+		Epoch                                     string
+		EarliestSeq, LatestSeq, ActiveRunStartSeq uint64
 	}
 	Lease struct {
 		TTLMs     int64     `json:"ttl_ms"`

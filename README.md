@@ -22,7 +22,7 @@ Streaming an AI agent over Server-Sent Events breaks the moment a user hits **F5
 - **Explicit gap protocol (`cursor_reset`):** Cursors from a previous epoch, evicted history, or beyond the stream head receive an explicit `event: cursor_reset` first frame, followed by the retained window and live stream on the same connection — never silent data loss.
 - **Stateful run control plane:** Enforces one active run per session (`run_policy`: `reject`, atomic `interrupt`, or FIFO `enqueue`), optional `run_id` fencing against stale workers, and a resumable command stream (`cancel`, `steer`, or custom commands).
 - **Atomic human-in-the-loop approvals & worker leases:** Parallel `approval_requested` gates keyed by `interrupt_id` resolve via atomic CAS (`409 approval_not_pending` on duplicate clicks from another tab). Heartbeating workers hold a lease (`POST /heartbeat`) so they can wait indefinitely for humans while crashed workers are sealed promptly as `worker_lost`.
-- **Production guards out of the box:** Three-tier byte quotas (`MaxEventBytes`, `MaxActiveRunBytes`, `MaxHistoryBytes`), `idempotency_key` retry deduplication, non-blocking slow-consumer eviction, and automatic idle-run sealing.
+- **Production guards out of the box:** Three-tier byte quotas (`MaxEventBytes`, `MaxActiveRunBytes`, `MaxHistoryBytes`), `idempotency_key` retry deduplication, pull-based fan-out (every subscriber reads the shared log by cursor, so a slow client never blocks writers or other subscribers), and automatic idle-run sealing.
 
 ---
 
@@ -187,11 +187,12 @@ event: cursor_reset
 data: {"reason":"cursor_expired","requested_epoch":"9f8e7d6c5b4a","requested_seq":1,"current_epoch":"9f8e7d6c5b4a","earliest_seq":2,"latest_seq":57,"active_run_start_seq":2}
 
 event: stream_error
-data: {"error":"slow_subscriber"}
+data: {"error":"insufficient_state"}
 ```
 
 - **Business event frames** always carry `id: <epoch>:<seq>` and **no `event:` line** (`EventSource` delivers them as `message`), preventing producer event types from colliding with control frames.
 - **Control frames** (`cursor_reset` as first frame only; `stream_error` before closing) carry **no `id:` line** and never use `event: error` (which collides with `EventSource`'s network error event).
+- **Falling behind:** a subscriber that has not read past history before `HistoryTTL` / `MaxHistoryBytes` evicts it receives `stream_error` `insufficient_state`; reconnecting with its last `id` yields a `cursor_reset`. The active run is pinned, so this only happens on finished history.
 - **Cursor resolution:** `Last-Event-ID` header takes precedence over `?after_seq=<epoch>:<seq>`; omitting both replays the retained window without `cursor_reset`.
 - **Command stream:** `GET /v1/sessions/{id}/commands/stream` uses the exact same wire framing with the session's `epoch` and an independent command `seq`.
 
@@ -228,7 +229,6 @@ All errors return JSON `{"error":"...","code":"..."}`:
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--addr` | `:8080` | HTTP listen address |
-| `--sub-buffer` | `128` | Per-subscriber live delivery channel capacity |
 | `--idle-ttl` | `30m` | Evict idle in-memory session actors after this duration |
 | `--keepalive` | `15s` | SSE `: keepalive` comment interval |
 | `--max-event-bytes` | `262144` (256 KiB) | Maximum payload bytes per published event |
@@ -247,8 +247,8 @@ All errors return JSON `{"error":"...","code":"..."}`:
 cmd/seamline/         HTTP/SSE server entrypoint & graceful shutdown
 cmd/simworker/        Reference agent worker (retries, leases, commands, approvals, run policies)
 internal/model/       Wire/domain types & <epoch>:<seq> cursor parser
-internal/hotwindow/   Storage interface & per-stream locked ring-buffer MemoryStorage
-internal/broker/      Per-session actors, lock-free caches, zero-gap replay + frame cache, FIFO queue, sweeper
+internal/hotwindow/   Storage interface & per-stream ring buffer of pre-encoded events with change notification
+internal/broker/      Per-session actors, cursor-pulled streams (one loop for replay and live), FIFO queue, sweeper
 internal/server/      REST + W3C SSE handler, pooled buffers, CORS & error mapping
 invariants_test.go    Executable architecture checks (go 1.23 stdlib-only, 4-layer imports, lock hierarchy, wire safety)
 ```

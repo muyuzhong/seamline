@@ -18,8 +18,7 @@ import (
 )
 
 var (
-	ErrSlowSubscriber         = errors.New("subscriber evicted due to slow consumption")
-	ErrInsufficientState      = errors.New("subscriber evicted: event history has a gap")
+	ErrInsufficientState      = errors.New("stream cursor fell behind the retained history")
 	ErrInvalidInput           = errors.New("invalid publish request")
 	ErrEventTooLarge          = errors.New("event payload exceeds the maximum event size")
 	ErrActiveRunQuotaExceeded = hotwindow.ErrActiveRunQuotaExceeded
@@ -34,51 +33,46 @@ var (
 )
 
 const (
-	DefaultSubscriberBufferSize = 128
 	DefaultIdleSessionTTL       = 30 * time.Minute
 	DefaultMaxEventBytes        = 256 << 10
 	DefaultActiveRunIdleTimeout = 2 * time.Minute
 	DefaultIdempotencyWindow    = hotwindow.DefaultIdempotencyWindow
 	DefaultLeaseTTL             = 30 * time.Second
-	maxInLockReplay             = 2048
-	maxFrameCacheBytes          = 2 << 20
+	streamBatch                 = 64
 )
 
 type (
-	EventEncoder func(dst []byte, ev *model.Event) []byte
-	Config       struct {
-		SubscriberBufferSize, MaxEventBytes                                              int
+	Config struct {
+		MaxEventBytes                                                                    int
 		IdleSessionTTL, SweepInterval, ActiveRunIdleTimeout, IdempotencyWindow, LeaseTTL time.Duration
 		InstanceID                                                                       string
 	}
 	Broker struct {
-		store          hotwindow.Storage
-		memStore       *hotwindow.MemoryStorage // non-nil only for unwrapped *hotwindow.MemoryStorage
-		cfg            Config
-		mu             sync.RWMutex
-		closed         bool
-		closedFlag     atomic.Bool
-		doneCh         chan struct{}
-		actors         map[string]*sessionActor
-		actorCache     sync.Map // lock-free read-mostly mirror of actors
-		activeRuns     sync.Map // sessionID -> *sessionActor with active run
-		sweepWg, subWg sync.WaitGroup
-	}
-	Subscription struct {
-		Epoch  string
-		Events <-chan model.Delivery
-		Cancel func()
-		Err    func() error
+		store      hotwindow.Storage
+		cfg        Config
+		mu         sync.RWMutex
+		closed     bool
+		closedFlag atomic.Bool
+		life       context.Context
+		stop       context.CancelFunc
+		doneCh     <-chan struct{}
+		actors     map[string]*sessionActor
+		actorCache sync.Map // lock-free read-mostly mirror of actors
+		activeRuns sync.Map // sessionID -> *sessionActor with active run
+		sweepWg    sync.WaitGroup
 	}
 	Stream struct {
-		Epoch string
-		Live  <-chan model.Delivery
-		actor *sessionActor
-		feed  *feed
-		sub   *subscriber
-		after model.Cursor
-		head  model.Cursor
-		runAt uint64
+		Epoch   string
+		store   hotwindow.Storage
+		actor   *sessionActor
+		id      string
+		isCmd   bool
+		cursor  uint64
+		reset   *model.CursorReset
+		buf     []model.RawEvent
+		closed  *atomic.Bool
+		done    chan struct{}
+		unwatch func() bool
 	}
 	turnOutcome struct {
 		res model.PublishResult
@@ -89,39 +83,18 @@ type (
 		req  model.PublishRequest
 		done chan turnOutcome
 	}
-	subscriber struct {
-		live, out chan model.Delivery
-		cancel    context.CancelCauseFunc
-		errMu     sync.Mutex
-		err       error
-	}
-	frameCache struct {
-		mu      sync.RWMutex
-		epoch   string
-		first   uint64
-		offsets []int
-		data    []byte
-	}
-	feed struct {
-		isCmd    bool
-		frames   frameCache
-		subs     []*subscriber
-		subIdx   map[*subscriber]int
-		subCount atomic.Int32
-	}
 	sessionActor struct {
-		mu               sync.Mutex
-		store            hotwindow.Storage
-		memStore         *hotwindow.MemoryStorage
-		activeRuns       *sync.Map
-		sessionID        string
-		idemWindow       time.Duration
-		meta             model.SessionMeta
-		events, commands feed
-		queue            []*runWaiter
-		closed           <-chan struct{}
-		lastActiveNano   atomic.Int64
-		pins             atomic.Int32 // >=0 active pin count; -1 evicted
+		mu             sync.Mutex
+		store          hotwindow.Storage
+		activeRuns     *sync.Map
+		sessionID      string
+		idemWindow     time.Duration
+		meta           model.SessionMeta
+		queue          []*runWaiter
+		closed         <-chan struct{}
+		lastActiveNano atomic.Int64
+		pins           atomic.Int32 // >=0 active pin count, open streams included; -1 evicted
+		subs           atomic.Int32
 	}
 )
 
@@ -148,13 +121,12 @@ func New(store hotwindow.Storage, cfg Config) *Broker {
 		store = hotwindow.NewMemoryStorage()
 	}
 	cfg = Config{
-		SubscriberBufferSize: posOr(cfg.SubscriberBufferSize, DefaultSubscriberBufferSize), MaxEventBytes: posOr(cfg.MaxEventBytes, DefaultMaxEventBytes),
-		IdleSessionTTL: posOr(cfg.IdleSessionTTL, DefaultIdleSessionTTL), SweepInterval: posOr(cfg.SweepInterval, time.Minute),
+		MaxEventBytes: posOr(cfg.MaxEventBytes, DefaultMaxEventBytes), IdleSessionTTL: posOr(cfg.IdleSessionTTL, DefaultIdleSessionTTL), SweepInterval: posOr(cfg.SweepInterval, time.Minute),
 		ActiveRunIdleTimeout: posOr(cfg.ActiveRunIdleTimeout, DefaultActiveRunIdleTimeout), IdempotencyWindow: posOr(cfg.IdempotencyWindow, DefaultIdempotencyWindow),
 		LeaseTTL: posOr(cfg.LeaseTTL, DefaultLeaseTTL), InstanceID: cmp.Or(cfg.InstanceID, randomHex(6)),
 	}
-	memStore, _ := store.(*hotwindow.MemoryStorage)
-	b := &Broker{store: store, memStore: memStore, cfg: cfg, doneCh: make(chan struct{}), actors: make(map[string]*sessionActor)}
+	life, stop := context.WithCancel(context.Background())
+	b := &Broker{store: store, cfg: cfg, life: life, stop: stop, doneCh: life.Done(), actors: make(map[string]*sessionActor)}
 	b.sweepWg.Add(1)
 	go b.sweepLoop()
 	return b
@@ -201,8 +173,8 @@ func (b *Broker) registerActor(meta model.SessionMeta) (*sessionActor, error) {
 		return existing, nil
 	}
 	a := &sessionActor{
-		store: b.store, memStore: b.memStore, activeRuns: &b.activeRuns, sessionID: meta.SessionID,
-		idemWindow: b.cfg.IdempotencyWindow, meta: meta, closed: b.doneCh, commands: feed{isCmd: true},
+		store: b.store, activeRuns: &b.activeRuns, sessionID: meta.SessionID,
+		idemWindow: b.cfg.IdempotencyWindow, meta: meta, closed: b.doneCh,
 	}
 	a.pins.Store(1)
 	a.touch()
@@ -224,7 +196,7 @@ func (b *Broker) CreateSession(ctx context.Context, id string) (model.SessionMet
 func (b *Broker) subCount(id string) int {
 	if v, ok := b.actorCache.Load(id); ok {
 		if a, ok := v.(*sessionActor); ok {
-			return int(a.events.subCount.Load())
+			return int(a.subs.Load())
 		}
 	}
 	return 0
@@ -281,27 +253,16 @@ func (b *Broker) Heartbeat(ctx context.Context, id string, req model.HeartbeatRe
 
 func (b *Broker) Close() error {
 	b.mu.Lock()
-	var actors map[string]*sessionActor
 	if !b.closed {
 		b.closed = true
 		b.closedFlag.Store(true)
-		close(b.doneCh)
-		actors, b.actors = b.actors, make(map[string]*sessionActor)
+		b.stop()
+		b.actors = make(map[string]*sessionActor)
 		b.actorCache.Clear()
 		b.activeRuns.Clear()
 	}
 	b.mu.Unlock()
-	for _, a := range actors {
-		a.mu.Lock()
-		for _, f := range [2]*feed{&a.events, &a.commands} {
-			for len(f.subs) > 0 {
-				f.dropLocked(f.subs[len(f.subs)-1], ErrBrokerClosed)
-			}
-		}
-		a.mu.Unlock()
-	}
 	b.sweepWg.Wait()
-	b.subWg.Wait()
 	return nil
 }
 
@@ -348,54 +309,6 @@ func (b *Broker) evictIdleActors(now time.Time) []string {
 	return live
 }
 
-func (s *subscriber) fail(err error) {
-	if err == nil {
-		return
-	}
-	s.errMu.Lock()
-	if s.err == nil {
-		s.err = err
-	}
-	s.errMu.Unlock()
-}
-
-func (s *subscriber) Err() error {
-	s.errMu.Lock()
-	defer s.errMu.Unlock()
-	return s.err
-}
-
-func (f *feed) addLocked(sub *subscriber) {
-	if f.subIdx == nil {
-		f.subIdx = make(map[*subscriber]int)
-	}
-	f.subIdx[sub] = len(f.subs)
-	f.subs = append(f.subs, sub)
-	f.subCount.Store(int32(len(f.subs)))
-}
-
-func (f *feed) dropLocked(sub *subscriber, err error) {
-	idx, ok := f.subIdx[sub]
-	if !ok {
-		return
-	}
-	last := len(f.subs) - 1
-	if idx != last {
-		moved := f.subs[last]
-		f.subs[idx] = moved
-		f.subIdx[moved] = idx
-	}
-	f.subs[last] = nil
-	f.subs = f.subs[:last]
-	delete(f.subIdx, sub)
-	f.subCount.Store(int32(len(f.subs)))
-	sub.fail(err)
-	if sub.cancel != nil {
-		sub.cancel(err)
-	}
-	close(sub.live)
-}
-
 func (a *sessionActor) touch() { a.lastActiveNano.Store(time.Now().UnixNano()) }
 func (a *sessionActor) unpin() { a.touch(); a.pins.Add(-1) }
 func (a *sessionActor) tryPin() bool {
@@ -409,12 +322,6 @@ func (a *sessionActor) tryPin() bool {
 		}
 	}
 }
-func (a *sessionActor) feed(isCmd bool) *feed {
-	if isCmd {
-		return &a.commands
-	}
-	return &a.events
-}
 
 func (a *sessionActor) entryOf(req model.PublishRequest) model.Entry {
 	return model.Entry{
@@ -423,13 +330,13 @@ func (a *sessionActor) entryOf(req model.PublishRequest) model.Entry {
 	}
 }
 
-func (a *sessionActor) commitLocked(ctx context.Context, f *feed, e model.Entry) (model.PublishResult, error) {
+func (a *sessionActor) commitLocked(ctx context.Context, isCmd bool, e model.Entry) (model.PublishResult, error) {
 	wasActive := a.meta.ActiveRunStartSeq != 0
 	commit := a.store.Append
-	if f.isCmd {
+	if isCmd {
 		commit = a.store.AppendCommand
 	}
-	res, evs, meta, err := commit(ctx, a.sessionID, e)
+	res, meta, err := commit(ctx, a.sessionID, e)
 	if err != nil {
 		return model.PublishResult{}, err
 	}
@@ -439,16 +346,6 @@ func (a *sessionActor) commitLocked(ctx context.Context, f *feed, e model.Entry)
 			a.activeRuns.Store(a.sessionID, a)
 		} else {
 			a.activeRuns.Delete(a.sessionID)
-		}
-	}
-	for _, ev := range evs {
-		d := model.Delivery{Kind: model.DeliveryEvent, Event: ev}
-		for i := len(f.subs) - 1; i >= 0; i-- {
-			select {
-			case f.subs[i].live <- d:
-			default:
-				f.dropLocked(f.subs[i], ErrSlowSubscriber)
-			}
 		}
 	}
 	a.startQueuedLocked()
@@ -481,7 +378,7 @@ func (a *sessionActor) startQueuedLocked() {
 			w.done <- turnOutcome{err: err}
 			continue
 		}
-		res, err := a.commitLocked(w.ctx, &a.events, a.entryOf(w.req))
+		res, err := a.commitLocked(w.ctx, false, a.entryOf(w.req))
 		w.done <- turnOutcome{res: res, err: err}
 	}
 }
@@ -495,7 +392,7 @@ func (a *sessionActor) sealIfExpiredLocked(now time.Time, idleTimeout time.Durat
 		deadline, reason = a.meta.Lease.ExpiresAt, workerLostPayload
 	}
 	if !now.Before(deadline) {
-		_, _ = a.commitLocked(context.Background(), &a.events, model.Entry{Type: model.TypeRunFailed, RunID: a.meta.ActiveRunID, Payload: reason})
+		_, _ = a.commitLocked(context.Background(), false, model.Entry{Type: model.TypeRunFailed, RunID: a.meta.ActiveRunID, Payload: reason})
 	}
 }
 
@@ -504,8 +401,7 @@ func (a *sessionActor) evictable(now time.Time, idleTTL time.Duration) bool {
 		return false
 	}
 	defer a.mu.Unlock()
-	if now.Sub(time.Unix(0, a.lastActiveNano.Load())) <= idleTTL ||
-		len(a.events.subs)+len(a.commands.subs) != 0 || a.meta.ActiveRunStartSeq != 0 {
+	if now.Sub(time.Unix(0, a.lastActiveNano.Load())) <= idleTTL || a.meta.ActiveRunStartSeq != 0 {
 		return false
 	}
 	return a.pins.CompareAndSwap(0, -1)
@@ -526,12 +422,6 @@ func (b *Broker) Publish(ctx context.Context, id string, req model.PublishReques
 }
 func (b *Broker) Submit(ctx context.Context, id string, req model.PublishRequest) (model.PublishResult, error) {
 	return b.publish(ctx, id, req, true)
-}
-func (b *Broker) Subscribe(ctx context.Context, id string, after model.Cursor) (*Subscription, error) {
-	return b.subscribe(ctx, id, after, false)
-}
-func (b *Broker) SubscribeCommands(ctx context.Context, id string, after model.Cursor) (*Subscription, error) {
-	return b.subscribe(ctx, id, after, true)
 }
 func (b *Broker) OpenStream(ctx context.Context, id string, after model.Cursor) (*Stream, error) {
 	return b.openStream(ctx, id, after, false)
@@ -559,20 +449,20 @@ func (b *Broker) publish(ctx context.Context, id string, req model.PublishReques
 		return model.PublishResult{}, err
 	}
 	defer a.unpin()
-	res, w, err := b.publishOrEnqueue(ctx, a, a.feed(isCmd), req)
+	res, w, err := b.publishOrEnqueue(ctx, a, isCmd, req)
 	if w != nil {
 		return b.awaitTurn(ctx, a, w)
 	}
 	return res, err
 }
 
-func (b *Broker) publishOrEnqueue(ctx context.Context, a *sessionActor, f *feed, req model.PublishRequest) (model.PublishResult, *runWaiter, error) {
+func (b *Broker) publishOrEnqueue(ctx context.Context, a *sessionActor, isCmd bool, req model.PublishRequest) (model.PublishResult, *runWaiter, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := b.checkOpen(ctx); err != nil {
 		return model.PublishResult{}, nil, err
 	}
-	res, err := a.commitLocked(ctx, f, a.entryOf(req))
+	res, err := a.commitLocked(ctx, isCmd, a.entryOf(req))
 	if req.RunPolicy != model.RunPolicyEnqueue || !errors.Is(err, ErrActiveRunExists) {
 		return res, nil, err
 	}
@@ -597,359 +487,79 @@ func (b *Broker) awaitTurn(ctx context.Context, a *sessionActor, w *runWaiter) (
 	return out.res, out.err
 }
 
-func (b *Broker) attach(ctx context.Context, id string, isCmd bool, sub *subscriber) (*sessionActor, *feed, model.Cursor, uint64, error) {
+func (b *Broker) openStream(ctx context.Context, id string, after model.Cursor, isCmd bool) (*Stream, error) {
 	a, err := b.acquireActor(ctx, id)
 	if err != nil {
-		return nil, nil, model.Cursor{}, 0, err
-	}
-	defer a.unpin()
-	f := a.feed(isCmd)
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if err := b.checkOpen(ctx); err != nil {
-		return nil, nil, model.Cursor{}, 0, err
-	}
-	f.addLocked(sub)
-	a.touch()
-	latest := a.meta.LatestSeq
-	if isCmd {
-		latest = a.meta.CommandLatestSeq
-	}
-	return a, f, model.Cursor{Epoch: a.meta.Epoch, Seq: latest}, a.meta.ActiveRunStartSeq, nil
-}
-
-func (b *Broker) openStream(ctx context.Context, id string, after model.Cursor, isCmd bool) (*Stream, error) {
-	sub := &subscriber{live: make(chan model.Delivery, b.cfg.SubscriberBufferSize)}
-	a, f, head, runAt, err := b.attach(ctx, id, isCmd, sub)
-	if err != nil {
 		return nil, err
 	}
-	return &Stream{Epoch: head.Epoch, Live: sub.live, actor: a, feed: f, sub: sub, after: after, head: head, runAt: runAt}, nil
-}
-
-func (st *Stream) Close() {
-	st.actor.mu.Lock()
-	st.feed.dropLocked(st.sub, nil)
-	st.actor.touch()
-	st.actor.mu.Unlock()
-}
-
-func (st *Stream) Err() error { return st.sub.Err() }
-
-func (st *Stream) Replay(ctx context.Context) (*model.CursorReset, []model.Event, error) {
-	return replayLog(ctx, st.actor, st.feed, st.after, st.head, st.runAt)
-}
-
-func (st *Stream) ReplayCached(ctx context.Context, dst []byte, onReset func([]byte, *model.CursorReset) ([]byte, error), encode EventEncoder) ([]byte, bool, error) {
-	return replayCached(ctx, st.actor, st.feed, st.after, st.head, st.runAt, dst, onReset, encode)
-}
-
-func (b *Broker) subscribe(ctx context.Context, id string, after model.Cursor, isCmd bool) (*Subscription, error) {
-	b.mu.RLock()
-	if b.closed {
-		b.mu.RUnlock()
-		return nil, ErrBrokerClosed
-	}
-	b.subWg.Add(1)
-	b.mu.RUnlock()
-
-	subCtx, cancel := context.WithCancelCause(ctx)
-	sub := &subscriber{live: make(chan model.Delivery, b.cfg.SubscriberBufferSize), out: make(chan model.Delivery, b.cfg.SubscriberBufferSize), cancel: cancel}
-	a, f, head, runStart, err := b.attach(ctx, id, isCmd, sub)
+	w, _, _, err := b.store.Read(ctx, id, isCmd, 0, 0, nil)
 	if err != nil {
-		cancel(err)
-		b.subWg.Done()
+		a.unpin()
 		return nil, err
 	}
-	go b.pump(subCtx, a, f, sub, after, head, runStart)
-	return &Subscription{Epoch: head.Epoch, Events: sub.out, Cancel: func() { cancel(nil) }, Err: func() error { return cmp.Or(sub.Err(), context.Cause(subCtx)) }}, nil
+	reset, start := resume(after, w)
+	if !isCmd {
+		a.subs.Add(1)
+	}
+	// A per-stream done channel keeps thousands of waiting streams off one shared channel lock.
+	st := &Stream{Epoch: w.Epoch, store: b.store, actor: a, id: id, isCmd: isCmd, cursor: start, reset: reset, buf: make([]model.RawEvent, 0, streamBatch), closed: &b.closedFlag, done: make(chan struct{})}
+	st.unwatch = context.AfterFunc(b.life, func() { close(st.done) })
+	return st, nil
 }
 
-func (b *Broker) pump(ctx context.Context, a *sessionActor, f *feed, sub *subscriber, after, head model.Cursor, runStart uint64) {
-	defer func() {
-		a.mu.Lock()
-		f.dropLocked(sub, nil)
-		a.touch()
-		a.mu.Unlock()
-		close(sub.out)
-		b.subWg.Done()
-	}()
-	reset, events, err := replayLog(ctx, a, f, after, head, runStart)
-	if reset != nil && !sub.send(ctx, model.Delivery{Kind: model.DeliveryCursorReset, Reset: reset}) {
-		return
-	}
-	for _, ev := range events {
-		if !sub.send(ctx, model.Delivery{Kind: model.DeliveryEvent, Event: ev}) {
-			return
-		}
-	}
-	if err != nil {
-		sub.fail(err)
-		sub.cancel(err)
-		return
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case d, ok := <-sub.live:
-			if !ok || !sub.send(ctx, d) {
-				return
-			}
-		}
-	}
-}
-
-func replayLog(ctx context.Context, a *sessionActor, f *feed, after, head model.Cursor, runStart uint64) (*model.CursorReset, []model.Event, error) {
-	if after == head || (after.IsZero() && head.Seq == 0) {
-		return nil, nil, nil
-	}
-	var from uint64
-	if after.Epoch == head.Epoch && after.Seq <= head.Seq {
-		from = after.Seq
-	}
-	read := a.store.ReadAfter
-	if f.isCmd {
-		read = a.store.ReadCommandsAfter
-	}
-	events, meta, err := read(ctx, a.sessionID, from)
-	if err != nil || meta.Epoch != head.Epoch {
-		return nil, nil, cmp.Or(err, ErrInsufficientState)
-	}
-	earliest := metaEarliest(meta, f.isCmd)
-	var reset *model.CursorReset
-	if reason := resetReason(after, head, earliest); reason != "" {
-		reset = makeReset(reason, after, head, earliest, runStart)
-	}
-	n, next, ok := scanChunk(events, max(from+1, earliest), head.Seq)
-	if !ok || next <= head.Seq {
-		return reset, events[:n], ErrInsufficientState
-	}
-	return reset, events[:n], nil
-}
-
-func replayCached(ctx context.Context, a *sessionActor, f *feed, after, head model.Cursor, runStart uint64, dst []byte, onReset func([]byte, *model.CursorReset) ([]byte, error), encode EventEncoder) ([]byte, bool, error) {
-	if after == head || (after.IsZero() && head.Seq == 0) {
-		return dst, true, nil
-	}
-	if a.memStore == nil {
-		return dst, false, nil
-	}
-	meta, ok, err := a.memStore.Stream(ctx, a.sessionID)
-	if err != nil || !ok || meta.Epoch != head.Epoch {
-		return dst, true, cmp.Or(err, ErrInsufficientState)
-	}
-	var from uint64
-	if after.Epoch == head.Epoch && after.Seq <= head.Seq {
-		from = after.Seq
-	}
-	earliest := metaEarliest(meta, f.isCmd)
-	if reason := resetReason(after, head, earliest); reason != "" {
-		dst, err = onReset(dst, makeReset(reason, after, head, earliest, runStart))
-		if err != nil {
-			return dst, true, err
-		}
-	}
-	want := max(from+1, earliest)
-	if want > head.Seq {
-		return dst, true, nil
-	}
-	if out, hit := f.frames.copyRange(dst, head.Epoch, want, head.Seq); hit {
-		return out, true, nil
-	}
-	return fillFrameCache(ctx, a, f, head, earliest, want, dst, encode)
-}
-
-func fillFrameCache(ctx context.Context, a *sessionActor, f *feed, head model.Cursor, earliest, want uint64, dst []byte, encode EventEncoder) ([]byte, bool, error) {
-	fc := &f.frames
-	fc.mu.Lock()
-	defer fc.mu.Unlock()
-	if fc.coversLocked(head.Epoch, want, head.Seq) {
-		return append(dst, fc.data[fc.offsets[want-fc.first]:fc.offsets[head.Seq-fc.first+1]]...), true, nil
-	}
-	if fc.epoch != head.Epoch {
-		fc.resetLocked(head.Epoch, earliest)
-	} else {
-		fc.trimLocked(earliest)
-	}
-	readAfter := max(earliest-min(earliest, 1), fc.topLocked())
-	handled, replayErr := fillFromVisit(ctx, a, f, fc, head, want, readAfter, encode)
-	if !handled || replayErr != nil {
-		return dst, handled, replayErr
-	}
-	if fc.coversLocked(head.Epoch, want, head.Seq) {
-		return append(dst, fc.data[fc.offsets[want-fc.first]:fc.offsets[head.Seq-fc.first+1]]...), true, nil
-	}
-	return dst, false, nil
-}
-
-func fillFromVisit(ctx context.Context, a *sessionActor, f *feed, fc *frameCache, head model.Cursor, want, readAfter uint64, encode EventEncoder) (bool, error) {
-	var handled bool
-	var replayErr error
-	visitErr := a.memStore.VisitAfter(ctx, a.sessionID, readAfter, f.isCmd, func(meta model.SessionMeta, p1, p2 []model.Event) {
-		if len(p1)+len(p2) > maxInLockReplay {
-			return
-		}
-		curEarliest := metaEarliest(meta, f.isCmd)
-		if meta.Epoch != head.Epoch || curEarliest > want {
-			handled, replayErr = true, ErrInsufficientState
-			return
-		}
-		fillStart := readAfter + 1
-		if curEarliest > fillStart {
-			fc.resetLocked(head.Epoch, curEarliest)
-			fillStart = curEarliest
-		}
-		handled = true
-		replayErr = emitChunks(p1, p2, fillStart, head.Seq, func(chunk []model.Event) {
-			if handled && !fc.appendChunkLocked(chunk, encode) {
-				handled = false
-			}
-		})
-	})
-	if visitErr != nil {
-		return true, visitErr
-	}
-	return handled, replayErr
-}
-
-func emitChunks(p1, p2 []model.Event, want, last uint64, fn func([]model.Event)) error {
-	for _, chunk := range [2][]model.Event{p1, p2} {
-		n, next, ok := scanChunk(chunk, want, last)
-		if n > 0 {
-			fn(chunk[:n])
-		}
-		if !ok {
-			return ErrInsufficientState
-		}
-		want = next
-		if want > last {
-			return nil
-		}
-	}
-	if want <= last {
-		return ErrInsufficientState
-	}
-	return nil
-}
-
-func scanChunk(chunk []model.Event, want, last uint64) (int, uint64, bool) {
-	n := 0
-	for i := range chunk {
-		seq := chunk[i].Seq
-		if seq > last {
-			return n, want, true
-		}
-		if seq != want {
-			return n, want, false
-		}
-		n++
-		want++
-	}
-	return n, want, true
-}
-
-func metaEarliest(meta model.SessionMeta, isCmd bool) uint64 {
-	if isCmd {
-		return meta.CommandEarliestSeq
-	}
-	return meta.EarliestSeq
-}
-
-func makeReset(reason string, after, head model.Cursor, earliest, runStart uint64) *model.CursorReset {
-	return &model.CursorReset{
-		Reason: reason, RequestedEpoch: after.Epoch, RequestedSeq: after.Seq, CurrentEpoch: head.Epoch,
-		EarliestSeq: min(earliest, head.Seq+1), LatestSeq: head.Seq, ActiveRunStartSeq: runStart,
-	}
-}
-
-func resetReason(after, head model.Cursor, earliest uint64) string {
+func resume(after model.Cursor, w model.Window) (*model.CursorReset, uint64) {
+	start := w.EarliestSeq - 1
+	var reason string
 	switch {
 	case after.IsZero():
-		return ""
-	case after.Epoch != head.Epoch:
-		return model.ResetEpochMismatch
-	case after.Seq > head.Seq:
-		return model.ResetCursorAhead
-	case after.Seq+1 < earliest:
-		return model.ResetCursorExpired
+	case after.Epoch != w.Epoch:
+		reason = model.ResetEpochMismatch
+	case after.Seq > w.LatestSeq:
+		reason = model.ResetCursorAhead
+	case after.Seq+1 < w.EarliestSeq:
+		reason = model.ResetCursorExpired
+	default:
+		start = after.Seq
 	}
-	return ""
-}
-
-func (c *frameCache) topLocked() uint64 {
-	if len(c.offsets) <= 1 {
-		return 0
+	if reason == "" {
+		return nil, start
 	}
-	return c.first + uint64(len(c.offsets)-2)
+	return &model.CursorReset{
+		Reason: reason, RequestedEpoch: after.Epoch, RequestedSeq: after.Seq, CurrentEpoch: w.Epoch,
+		EarliestSeq: min(w.EarliestSeq, w.LatestSeq+1), LatestSeq: w.LatestSeq, ActiveRunStartSeq: w.ActiveRunStartSeq,
+	}, start
 }
 
-func (c *frameCache) coversLocked(epoch string, want, last uint64) bool {
-	return c.epoch == epoch && len(c.offsets) > 1 && c.first <= want && last <= c.topLocked()
-}
-
-func (c *frameCache) copyRange(dst []byte, epoch string, want, last uint64) ([]byte, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if !c.coversLocked(epoch, want, last) {
-		return dst, false
+func (st *Stream) Next(ctx context.Context) (*model.CursorReset, []model.RawEvent, <-chan struct{}, error) {
+	reset := st.reset
+	st.reset = nil
+	if st.closed.Load() {
+		return reset, nil, nil, ErrBrokerClosed
 	}
-	return append(dst, c.data[c.offsets[want-c.first]:c.offsets[last-c.first+1]]...), true
+	w, evs, wait, err := st.store.Read(ctx, st.id, st.isCmd, st.cursor, streamBatch, st.buf[:0])
+	st.buf = evs
+	if err == nil && (w.Epoch != st.Epoch || st.cursor+1 < w.EarliestSeq) {
+		err = ErrInsufficientState
+	}
+	if err != nil {
+		return reset, nil, nil, err
+	}
+	if n := len(evs); n > 0 {
+		st.cursor = evs[n-1].Seq
+	}
+	return reset, evs, wait, nil
 }
 
-func (c *frameCache) resetLocked(epoch string, first uint64) {
-	c.epoch, c.first = epoch, first
-	c.offsets, c.data = append(c.offsets[:0], 0), c.data[:0]
-}
+func (st *Stream) Done() <-chan struct{} { return st.done }
 
-func (c *frameCache) trimLocked(earliest uint64) {
-	if len(c.offsets) <= 1 || earliest <= c.first {
+func (st *Stream) Close() {
+	if st.actor == nil {
 		return
 	}
-	if earliest > c.topLocked()+1 {
-		c.resetLocked(c.epoch, earliest)
-		return
+	st.unwatch()
+	if !st.isCmd {
+		st.actor.subs.Add(-1)
 	}
-	drop := int(earliest - c.first)
-	cut := c.offsets[drop]
-	if cut*2 < len(c.data) {
-		return
-	}
-	c.data = c.data[:copy(c.data, c.data[cut:])]
-	keep := len(c.offsets) - drop
-	for i := 0; i < keep; i++ {
-		c.offsets[i] = c.offsets[i+drop] - cut
-	}
-	c.offsets, c.first = c.offsets[:keep], earliest
-}
-
-func (c *frameCache) appendChunkLocked(chunk []model.Event, encode EventEncoder) bool {
-	for i := range chunk {
-		ev := &chunk[i]
-		if len(c.offsets) == 1 {
-			c.first = ev.Seq
-		}
-		if ev.Seq != c.first+uint64(len(c.offsets)-1) {
-			return false
-		}
-		c.data = encode(c.data, ev)
-		c.offsets = append(c.offsets, len(c.data))
-		if len(c.data) > maxFrameCacheBytes {
-			c.resetLocked("", 0)
-			return false
-		}
-	}
-	return true
-}
-
-func (s *subscriber) send(ctx context.Context, d model.Delivery) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-	select {
-	case s.out <- d:
-		return true
-	case <-ctx.Done():
-		return false
-	}
+	st.actor.unpin()
+	st.actor = nil
 }

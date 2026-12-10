@@ -34,11 +34,11 @@ func TestCommandsReachLateAndReconnectingWorkers(t *testing.T) {
 	if _, err := b.Submit(ctx, sid, command(model.TypeCancel, "", "")); !errors.Is(err, ErrNoActiveRun) {
 		t.Fatalf("want ErrNoActiveRun, got %v", err)
 	}
-	events, err := b.Subscribe(ctx, sid, model.Cursor{})
+	events, err := subscribe(ctx, b, sid, model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer events.Cancel()
+	defer events.Close()
 	start := ev(model.TypeRunStarted, "")
 	start.RunID = "run_a"
 	mustPublish(t, b, sid, start)
@@ -47,7 +47,7 @@ func TestCommandsReachLateAndReconnectingWorkers(t *testing.T) {
 	}
 	early := mustSubmit(t, b, sid, command(model.TypeSteer, "", "ui-1"))
 
-	worker, err := b.SubscribeCommands(ctx, sid, model.Cursor{})
+	worker, err := subscribeCommands(ctx, b, sid, model.Cursor{})
 	if err != nil {
 		t.Fatalf("SubscribeCommands: %v", err)
 	}
@@ -58,13 +58,13 @@ func TestCommandsReachLateAndReconnectingWorkers(t *testing.T) {
 	if got := recvEvent(t, worker); got.Seq != 2 || got.Type != model.TypeCancel {
 		t.Fatalf("want the live cancel, got %+v", got)
 	}
-	worker.Cancel()
+	worker.Close()
 
-	resumed, err := b.SubscribeCommands(ctx, sid, early.Cursor())
+	resumed, err := subscribeCommands(ctx, b, sid, early.Cursor())
 	if err != nil {
 		t.Fatalf("SubscribeCommands(resume): %v", err)
 	}
-	defer resumed.Cancel()
+	defer resumed.Close()
 	if got := recvEvent(t, resumed); got.Seq != 2 {
 		t.Fatalf("a reconnect must resume after its cursor, got %+v", got)
 	}

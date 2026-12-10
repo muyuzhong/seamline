@@ -571,15 +571,15 @@ type refusalSignal struct {
 	refused chan string
 }
 
-func (s *refusalSignal) Append(ctx context.Context, id string, e model.Entry) (model.PublishResult, []model.Event, model.SessionMeta, error) {
-	res, evs, meta, err := s.MemoryStorage.Append(ctx, id, e)
+func (s *refusalSignal) Append(ctx context.Context, id string, e model.Entry) (model.PublishResult, model.SessionMeta, error) {
+	res, meta, err := s.MemoryStorage.Append(ctx, id, e)
 	if errors.Is(err, hotwindow.ErrActiveRunExists) {
 		select {
 		case s.refused <- e.RunID:
 		default:
 		}
 	}
-	return res, evs, meta, err
+	return res, meta, err
 }
 
 func waitFor[T comparable](t *testing.T, ch <-chan T, want T) {
@@ -703,68 +703,6 @@ func TestRunPoliciesOverHTTPAndEnqueuedClientDisconnect(t *testing.T) {
 	}
 }
 
-type stallResponseWriter struct {
-	header      http.Header
-	status      int
-	connectedCh chan struct{}
-	unblockCh   chan struct{}
-	buf         bytes.Buffer
-}
-
-func (w *stallResponseWriter) Header() http.Header {
-	return w.header
-}
-
-func (w *stallResponseWriter) WriteHeader(statusCode int) {
-	w.status = statusCode
-}
-
-func (w *stallResponseWriter) Write(p []byte) (int, error) {
-	return w.buf.Write(p)
-}
-
-func (w *stallResponseWriter) Flush() {
-	select {
-	case <-w.connectedCh:
-	default:
-		close(w.connectedCh)
-		<-w.unblockCh
-	}
-}
-
-func TestSlowSubscriberEmitsSSEErrorFrame(t *testing.T) {
-	brk := broker.New(hotwindow.NewMemoryStorage(), broker.Config{SubscriberBufferSize: 2})
-	defer func() {
-		_ = brk.Close()
-	}()
-	h := server.NewHandler(brk, server.Config{KeepaliveInterval: 10 * time.Second})
-
-	rw := &stallResponseWriter{header: make(http.Header), connectedCh: make(chan struct{}), unblockCh: make(chan struct{})}
-	req := httptest.NewRequest(http.MethodGet, "/v1/sessions/slow-sess/stream", nil)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		h.ServeHTTP(rw, req)
-	}()
-	<-rw.connectedCh
-
-	for i := 1; i <= 12; i++ {
-		if _, err := brk.Publish(context.Background(), "slow-sess", textEv(fmt.Sprintf("chunk-%d ", i))); err != nil {
-			t.Fatalf("Publish %d: %v", i, err)
-		}
-	}
-	close(rw.unblockCh)
-	<-done
-
-	wire := rw.buf.String()
-	if rw.status != http.StatusOK || !strings.Contains(wire, "event: stream_error\ndata: {\"error\":\"slow_subscriber\"}\n\n") {
-		t.Fatalf("expected slow_subscriber stream_error frame (status %d), got:\n%s", rw.status, wire)
-	}
-	if strings.Contains(wire, "event: error\n") {
-		t.Fatalf("must not emit a colliding event: error frame:\n%s", wire)
-	}
-}
-
 func TestCursorResetFrameOnEpochMismatch(t *testing.T) {
 	_, srv := newTestEnv(t, "newepoch", broker.Config{}, server.Config{KeepaliveInterval: 5 * time.Second})
 	doPostJSON(t, srv.URL+"/v1/sessions/ep-sess/events", ev("user_message", map[string]string{"content": "kept"}), http.StatusOK, nil)
@@ -790,14 +728,17 @@ func TestCursorResetFrameOnEpochMismatch(t *testing.T) {
 	}
 }
 
-type gappyStore struct {
+type evictingStore struct {
 	*hotwindow.MemoryStorage
-	dropSeq uint64
+	evictedThrough uint64
 }
 
-func (g *gappyStore) ReadAfter(ctx context.Context, id string, after uint64) ([]model.Event, model.SessionMeta, error) {
-	events, meta, err := g.MemoryStorage.ReadAfter(ctx, id, after)
-	return slices.DeleteFunc(events, func(e model.Event) bool { return e.Seq == g.dropSeq }), meta, err
+func (s *evictingStore) Read(ctx context.Context, id string, commands bool, after uint64, limit int, dst []model.RawEvent) (model.Window, []model.RawEvent, <-chan struct{}, error) {
+	w, evs, wait, err := s.MemoryStorage.Read(ctx, id, commands, after, limit, dst)
+	if limit > 0 {
+		w.EarliestSeq = max(w.EarliestSeq, s.evictedThrough+1)
+	}
+	return w, evs, wait, err
 }
 
 func readStreamUntilClosed(t *testing.T, url string, afterConnect func()) string {
@@ -824,7 +765,7 @@ func readStreamUntilClosed(t *testing.T, url string, afterConnect func()) string
 
 func TestTerminalStreamFrames(t *testing.T) {
 	t.Run("insufficient_state", func(t *testing.T) {
-		brk := broker.New(&gappyStore{MemoryStorage: hotwindow.NewMemoryStorage(), dropSeq: 2}, broker.Config{})
+		brk := broker.New(&evictingStore{MemoryStorage: hotwindow.NewMemoryStorage(), evictedThrough: 2}, broker.Config{})
 		srv := httptest.NewServer(server.NewHandler(brk, server.Config{}))
 		t.Cleanup(func() {
 			_ = brk.Close()
@@ -837,10 +778,10 @@ func TestTerminalStreamFrames(t *testing.T) {
 
 		wire := readStreamUntilClosed(t, base+"/stream", func() {})
 		if !strings.HasSuffix(wire, "event: stream_error\ndata: {\"error\":\"insufficient_state\"}\n\n") {
-			t.Fatalf("a replay gap must end the stream with insufficient_state:\n%s", wire)
+			t.Fatalf("history evicted under an open stream must end it with insufficient_state:\n%s", wire)
 		}
 		if strings.Contains(wire, `"seq":3`) {
-			t.Fatalf("events after the gap must not be sent:\n%s", wire)
+			t.Fatalf("no event may be sent across the gap:\n%s", wire)
 		}
 	})
 
@@ -884,8 +825,8 @@ type canceledErrStore struct {
 	*hotwindow.MemoryStorage
 }
 
-func (s *canceledErrStore) Append(_ context.Context, _ string, _ model.Entry) (model.PublishResult, []model.Event, model.SessionMeta, error) {
-	return model.PublishResult{}, nil, model.SessionMeta{}, fmt.Errorf("upstream aborted: %w", context.Canceled)
+func (s *canceledErrStore) Append(_ context.Context, _ string, _ model.Entry) (model.PublishResult, model.SessionMeta, error) {
+	return model.PublishResult{}, model.SessionMeta{}, fmt.Errorf("upstream aborted: %w", context.Canceled)
 }
 
 func TestWrappedContextCanceledWritesErrorStatus(t *testing.T) {

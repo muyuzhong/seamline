@@ -2,10 +2,7 @@ package broker
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,13 +46,13 @@ func TestCursorResetReasons(t *testing.T) {
 		{"bare seq", "", 3, model.ResetEpochMismatch, 4},
 		{"ahead", "ep-A", 9, model.ResetCursorAhead, 4},
 	}
-	subs := make([]*Subscription, len(cases))
+	subs := make([]*testSub, len(cases))
 	for i, tc := range cases {
-		sub, err := b.Subscribe(ctx, sid, model.Cursor{Epoch: tc.epoch, Seq: tc.seq})
+		sub, err := subscribe(ctx, b, sid, model.Cursor{Epoch: tc.epoch, Seq: tc.seq})
 		if err != nil {
 			t.Fatalf("%s: Subscribe: %v", tc.name, err)
 		}
-		defer sub.Cancel()
+		defer sub.Close()
 		subs[i] = sub
 		checkResetPrefix(t, tc, sub)
 	}
@@ -68,7 +65,7 @@ func TestCursorResetReasons(t *testing.T) {
 	}
 }
 
-func checkResetPrefix(t *testing.T, tc resetCase, sub *Subscription) {
+func checkResetPrefix(t *testing.T, tc resetCase, sub *testSub) {
 	t.Helper()
 	if tc.wantReason != "" {
 		d := recv(t, sub, 2*time.Second)
@@ -76,8 +73,8 @@ func checkResetPrefix(t *testing.T, tc resetCase, sub *Subscription) {
 			Reason: tc.wantReason, RequestedEpoch: tc.epoch, RequestedSeq: tc.seq, CurrentEpoch: "ep-A",
 			EarliestSeq: 4, LatestSeq: 7, ActiveRunStartSeq: 6,
 		}
-		if d.Kind != model.DeliveryCursorReset || d.Reset == nil || *d.Reset != want {
-			t.Fatalf("%s: first delivery = %+v (reset=%+v), want cursor reset %+v", tc.name, d, d.Reset, want)
+		if d.reset == nil || *d.reset != want {
+			t.Fatalf("%s: first delivery = %+v (reset=%+v), want cursor reset %+v", tc.name, d, d.reset, want)
 		}
 	}
 	if tc.wantFirst == 0 {
@@ -87,63 +84,5 @@ func checkResetPrefix(t *testing.T, tc resetCase, sub *Subscription) {
 		if got := recvEvent(t, sub); got.Seq != seq {
 			t.Fatalf("%s: replay got seq %d, want %d", tc.name, got.Seq, seq)
 		}
-	}
-}
-
-type gappyStore struct {
-	*hotwindow.MemoryStorage
-	dropSeq atomic.Uint64
-}
-
-func (g *gappyStore) ReadAfter(ctx context.Context, id string, after uint64) ([]model.Event, model.SessionMeta, error) {
-	events, info, err := g.MemoryStorage.ReadAfter(ctx, id, after)
-	drop := g.dropSeq.Load()
-	out := events[:0]
-	for _, e := range events {
-		if e.Seq != drop {
-			out = append(out, e)
-		}
-	}
-	return out, info, err
-}
-
-func TestReplayGapEndsWithInsufficientState(t *testing.T) {
-	for _, drop := range []uint64{2, 3} {
-		t.Run(fmt.Sprintf("drop-%d", drop), func(t *testing.T) {
-			st := &gappyStore{MemoryStorage: hotwindow.NewMemoryStorage()}
-			b := New(st, Config{})
-			closeBroker(t, b)
-			for i := 1; i <= 3; i++ {
-				mustPublish(t, b, "gap", ev("msg", ""))
-			}
-			st.dropSeq.Store(drop)
-
-			sub, err := b.Subscribe(context.Background(), "gap", model.Cursor{})
-			if err != nil {
-				t.Fatalf("Subscribe: %v", err)
-			}
-			defer sub.Cancel()
-			var got []uint64
-			deadline := time.After(2 * time.Second)
-			for open := true; open; {
-				select {
-				case d, ok := <-sub.Events:
-					if ok {
-						got = append(got, d.Event.Seq)
-					}
-					open = ok
-				case <-deadline:
-					t.Fatalf("subscription must end on a replay gap; still open after %v", got)
-				}
-			}
-			if !errors.Is(sub.Err(), ErrInsufficientState) {
-				t.Fatalf("want ErrInsufficientState after receiving %v, got %v", got, sub.Err())
-			}
-			for _, seq := range got {
-				if seq >= drop {
-					t.Fatalf("events after the gap must not be delivered, got %v", got)
-				}
-			}
-		})
 	}
 }

@@ -24,7 +24,6 @@ func main() {
 		sCfg server.Config
 	)
 	flag.StringVar(&addr, "addr", ":8080", "HTTP listen address")
-	flag.IntVar(&bCfg.SubscriberBufferSize, "sub-buffer", broker.DefaultSubscriberBufferSize, "per-subscriber live event channel buffer size")
 	flag.DurationVar(&bCfg.IdleSessionTTL, "idle-ttl", broker.DefaultIdleSessionTTL, "idle session actor eviction TTL")
 	flag.DurationVar(&sCfg.KeepaliveInterval, "keepalive", server.DefaultKeepaliveInterval, "SSE keepalive comment interval")
 	flag.IntVar(&bCfg.MaxEventBytes, "max-event-bytes", broker.DefaultMaxEventBytes, "maximum payload bytes of one published event")

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,7 +25,6 @@ const (
 	sseInitCap               = 4 << 10
 	sseMaxPoolCap            = 256 << 10
 	sseFlushThreshold        = 32 << 10
-	sseMaxLiveBatch          = 64
 )
 
 type Config struct{ KeepaliveInterval time.Duration }
@@ -233,20 +233,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func appendJSONString(dst []byte, s string) []byte {
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
-			raw, _ := json.Marshal(s)
-			return append(dst, raw...)
-		}
-	}
-	return append(append(append(dst, '"'), s...), '"')
-}
-
 func writePublishResult(w http.ResponseWriter, res model.PublishResult) {
 	var stack [128]byte
 	b := append(stack[:0], `{"epoch":`...)
-	b = appendJSONString(b, res.Epoch)
+	b = model.AppendJSONString(b, res.Epoch)
 	b = append(b, `,"seq":`...)
 	b = strconv.AppendUint(b, res.Seq, 10)
 	if res.Deduplicated {
@@ -298,107 +288,54 @@ func (s *sseWriter) openHeaders(epoch string) {
 
 func (s *sseWriter) stream(ctx context.Context, st *broker.Stream, keepalive time.Duration) {
 	s.openHeaders(st.Epoch)
-	if !s.writeReplay(ctx, st) || ctx.Err() != nil {
-		return
-	}
+	idPrefix := []byte("id: " + st.Epoch + ":")
 	ticker := time.NewTicker(keepalive)
 	defer ticker.Stop()
 	for {
-		select {
-		case <-ctx.Done():
+		reset, evs, wait, err := st.Next(ctx)
+		s.appendFrames(idPrefix, reset, evs)
+		if err != nil {
+			s.streamError(err)
 			return
-		case <-ticker.C:
-			s.buf = append(s.buf, ": keepalive\n\n"...)
-			if s.flush() != nil {
-				return
-			}
-		case d, ok := <-st.Live:
-			if !ok {
-				s.streamError(st.Err())
-				return
-			}
-			if !s.writeLiveBatch(d, st) {
-				return
-			}
+		}
+		if wait == nil && len(s.buf) < sseFlushThreshold {
+			continue
+		}
+		if s.flush() != nil || (wait != nil && !s.await(ctx, st, wait, ticker)) {
+			return
 		}
 	}
 }
 
-func (s *sseWriter) writeReplay(ctx context.Context, st *broker.Stream) bool {
-	var resetDone bool
-	buf, handled, err := st.ReplayCached(ctx, s.buf,
-		func(dst []byte, reset *model.CursorReset) ([]byte, error) {
-			resetDone = true
-			return appendControlFrame(dst, "cursor_reset", reset)
-		},
-		s.appendEventTo,
-	)
-	s.buf = buf
-	if !handled {
-		return s.writeReplaySlice(ctx, st, resetDone)
+func (s *sseWriter) await(ctx context.Context, st *broker.Stream, wait <-chan struct{}, ticker *time.Ticker) bool {
+	select {
+	case <-wait:
+		return true
+	case <-ticker.C:
+		s.buf = append(s.buf, ": keepalive\n\n"...)
+		return s.flush() == nil
+	case <-ctx.Done():
+	case <-st.Done():
 	}
-	if err != nil {
-		s.streamError(err)
-		return false
-	}
-	return s.flush() == nil
+	return false
 }
 
-func (s *sseWriter) writeReplaySlice(ctx context.Context, st *broker.Stream, skipReset bool) bool {
-	reset, events, err := st.Replay(ctx)
-	if reset != nil && !skipReset {
-		var cerr error
-		if s.buf, cerr = appendControlFrame(s.buf, "cursor_reset", reset); cerr != nil {
-			return false
-		}
+func (s *sseWriter) appendFrames(idPrefix []byte, reset *model.CursorReset, evs []model.RawEvent) {
+	if reset != nil {
+		s.buf, _ = appendControlFrame(s.buf, "cursor_reset", reset)
 	}
-	for i := range events {
-		s.buf = s.appendEventTo(s.buf, &events[i])
-		if len(s.buf) >= sseFlushThreshold && s.writeBuf() != nil {
-			return false
-		}
+	n := 0
+	for i := range evs {
+		n += len(idPrefix) + len(evs[i].JSON) + 32
 	}
-	if err != nil {
-		s.streamError(err)
-		return false
+	s.buf = slices.Grow(s.buf, n)
+	for i := range evs {
+		s.buf = append(s.buf, idPrefix...)
+		s.buf = strconv.AppendUint(s.buf, evs[i].Seq, 10)
+		s.buf = append(s.buf, "\ndata: "...)
+		s.buf = append(s.buf, evs[i].JSON...)
+		s.buf = append(s.buf, "\n\n"...)
 	}
-	return s.flush() == nil
-}
-
-func (s *sseWriter) writeLiveBatch(first model.Delivery, st *broker.Stream) bool {
-	s.appendDelivery(&first)
-	for i := 0; i < sseMaxLiveBatch && len(s.buf) < sseFlushThreshold; i++ {
-		select {
-		case d, ok := <-st.Live:
-			if !ok {
-				s.streamError(st.Err())
-				return false
-			}
-			s.appendDelivery(&d)
-		default:
-			return s.flush() == nil
-		}
-	}
-	return s.flush() == nil
-}
-
-func (s *sseWriter) appendDelivery(d *model.Delivery) {
-	if d.Kind != model.DeliveryCursorReset {
-		s.buf = s.appendEventTo(s.buf, &d.Event)
-		return
-	}
-	s.buf, _ = appendControlFrame(s.buf, "cursor_reset", d.Reset)
-}
-
-func (s *sseWriter) appendEventTo(b []byte, ev *model.Event) []byte {
-	raw, _ := json.Marshal(ev)
-	b = append(b, "id: "...)
-	b = append(b, ev.Epoch...)
-	b = append(b, ':')
-	b = strconv.AppendUint(b, ev.Seq, 10)
-	b = append(b, "\ndata: "...)
-	b = append(b, raw...)
-	return append(b, "\n\n"...)
 }
 
 func appendControlFrame(dst []byte, event string, v any) ([]byte, error) {
@@ -414,26 +351,18 @@ func appendControlFrame(dst []byte, event string, v any) ([]byte, error) {
 }
 
 func (s *sseWriter) streamError(err error) {
-	if errors.Is(err, broker.ErrSlowSubscriber) {
-		s.buf = append(s.buf, "event: stream_error\ndata: {\"error\":\"slow_subscriber\"}\n\n"...)
-	} else if errors.Is(err, broker.ErrInsufficientState) {
+	if errors.Is(err, broker.ErrInsufficientState) {
 		s.buf = append(s.buf, "event: stream_error\ndata: {\"error\":\"insufficient_state\"}\n\n"...)
 	}
 	_ = s.flush()
 }
 
-func (s *sseWriter) writeBuf() error {
-	if len(s.buf) == 0 {
-		return nil
-	}
-	_, err := s.w.Write(s.buf)
-	s.buf = s.buf[:0]
-	return err
-}
-
 func (s *sseWriter) flush() error {
-	if err := s.writeBuf(); err != nil {
-		return err
+	if len(s.buf) > 0 {
+		_, err := s.w.Write(s.buf)
+		if s.buf = s.buf[:0]; err != nil {
+			return err
+		}
 	}
 	s.f.Flush()
 	return nil

@@ -37,24 +37,21 @@ func runDomainModelPropertyTrial(t *testing.T, seed uint64) {
 			IdempotencyWindow: time.Minute,
 		}),
 	)
-	b := New(store, Config{
-		SubscriberBufferSize: 2048,
-		IdleSessionTTL:       time.Minute,
-		SweepInterval:        time.Hour,
-	})
+	b := New(store, Config{IdleSessionTTL: time.Minute, SweepInterval: time.Hour})
 	closeBroker(t, b)
 	const sid = "model-prop"
 
-	liveSub, err := b.Subscribe(ctx, sid, model.Cursor{})
+	liveSub, err := subscribe(ctx, b, sid, model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer liveSub.Cancel()
+	defer liveSub.Close()
 
 	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
 	var runSeq int
 	var prevCmdTop uint64
 	deadRuns := make([]string, 0, 16)
+	var log []model.Event
 
 	nextRunID := func() string {
 		runSeq++
@@ -94,6 +91,7 @@ func runDomainModelPropertyTrial(t *testing.T, seed uint64) {
 				verifyReconnectCursorInvariant(t, ctx, b, sid, rng, meta)
 			}
 		}
+		log = append(log, drainLiveEvents(t, ctx, liveSub)...)
 	}
 
 	finalMeta, ok, err := store.Stream(ctx, sid)
@@ -101,7 +99,9 @@ func runDomainModelPropertyTrial(t *testing.T, seed uint64) {
 		t.Fatalf("final Stream: ok=%v err=%v", ok, err)
 	}
 	assertMetaInvariants(t, ctx, store, sid, finalMeta, &prevCmdTop)
-	log := drainLiveEvents(t, liveSub, finalMeta.LatestSeq)
+	if uint64(len(log)) != finalMeta.LatestSeq {
+		t.Fatalf("I1 violated: live feed delivered %d events, want %d", len(log), finalMeta.LatestSeq)
+	}
 	assertEventLogInvariants(t, log)
 }
 
@@ -281,7 +281,7 @@ func assertMetaInvariants(t *testing.T, ctx context.Context, store hotwindow.Sto
 		if meta.ActiveRunStartSeq == 0 || meta.EarliestSeq > meta.ActiveRunStartSeq {
 			t.Fatalf("I2 violated: active run truncated or unpinned: %+v", meta)
 		}
-		events, _, err := store.ReadAfter(ctx, sid, meta.ActiveRunStartSeq-1)
+		events, err := readLog(ctx, store, sid, false, meta.ActiveRunStartSeq-1)
 		if err != nil || len(events) == 0 || events[0].Seq != meta.ActiveRunStartSeq || events[len(events)-1].Seq != meta.LatestSeq {
 			t.Fatalf("I2 violated: active run slice incomplete: meta=%+v len=%d err=%v", meta, len(events), err)
 		}
@@ -293,7 +293,7 @@ func assertMetaInvariants(t *testing.T, ctx context.Context, store hotwindow.Sto
 	if meta.CommandEarliestSeq != meta.CommandLatestSeq+1 {
 		t.Fatalf("I6 violated: finished run did not purge command buffer: %+v", meta)
 	}
-	if cmds, _, err := store.ReadCommandsAfter(ctx, sid, 0); err != nil || len(cmds) != 0 {
+	if cmds, err := readLog(ctx, store, sid, true, 0); err != nil || len(cmds) != 0 {
 		t.Fatalf("I6 violated: finished run leaked %d commands (err=%v)", len(cmds), err)
 	}
 }
@@ -331,9 +331,9 @@ func verifyReconnectCursorInvariant(t *testing.T, ctx context.Context, b *Broker
 		t.Fatalf("OpenStream(%+v): %v", after, err)
 	}
 	defer st.Close()
-	reset, events, err := st.Replay(ctx)
+	reset, events, err := readAvailable(ctx, st)
 	if err != nil {
-		t.Fatalf("Replay(%+v): %v", after, err)
+		t.Fatalf("read after %+v: %v", after, err)
 	}
 	if wantReset == "" && reset != nil {
 		t.Fatalf("I1/S-04 violated: unexpected cursor_reset %+v for after=%+v meta=%+v", reset, after, meta)
@@ -351,14 +351,13 @@ func verifyReconnectCursorInvariant(t *testing.T, ctx context.Context, b *Broker
 	}
 }
 
-func drainLiveEvents(t *testing.T, sub *Subscription, targetSeq uint64) []model.Event {
+func drainLiveEvents(t *testing.T, ctx context.Context, sub *testSub) []model.Event {
 	t.Helper()
-	out := make([]model.Event, 0, targetSeq)
-	for uint64(len(out)) < targetSeq {
-		ev := recvEvent(t, sub)
-		out = append(out, ev)
+	reset, events, err := readAvailable(ctx, sub.Stream)
+	if reset != nil || err != nil {
+		t.Fatalf("live feed must keep up without a reset or error: reset=%+v err=%v", reset, err)
 	}
-	return out
+	return events
 }
 
 func assertEventLogInvariants(t *testing.T, log []model.Event) {
