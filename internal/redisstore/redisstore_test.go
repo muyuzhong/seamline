@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"hash/crc32"
+	"maps"
 	"os"
 	"slices"
 	"sync/atomic"
@@ -89,6 +90,20 @@ func TestReadersWakeWhenTheSubscriptionDrops(t *testing.T) {
 		t.Fatalf("Append: %v", err)
 	}
 	woken(wake, "a write on a re-subscribed session")
+
+	wake = subscribed()
+	s.hub.mu.Lock()
+	shards := slices.Collect(maps.Values(s.hub.shards))
+	s.hub.mu.Unlock()
+	for _, ps := range shards {
+		_ = ps.SUnsubscribe(ctx) // what the server sends when it gives the slot away
+	}
+	woken(wake, "the server unsubscribed the channel")
+	wake = subscribed()
+	if _, err := s.Append(ctx, id, model.Entry{Type: "msg"}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	woken(wake, "a write after re-subscribing")
 }
 
 func TestHandOffResultsDoNotOutliveTheirWaiter(t *testing.T) {

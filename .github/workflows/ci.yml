@@ -99,4 +99,4 @@ jobs:
       - name: Run the shared storage contract with the race detector
         env:
           SEAMLINE_TEST_REDIS_URL: redis://localhost:6379/0
-        run: go test -race -count=2 -v ./internal/redisstore/
+        run: go test -race -count=2 -v ./internal/redisstore/ ./internal/e2e/ ./cmd/seamline/
