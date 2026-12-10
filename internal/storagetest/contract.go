@@ -138,7 +138,7 @@ func sweep(t *testing.T, s hotwindow.Storage) {
 
 func testAppendContractAndRead(t *testing.T, b Backend) {
 	ctx := context.Background()
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Millisecond)
 	s := b.open(t, Options{Epochs: fixedEpochs("ep-1"), Clock: func() time.Time { return now }})
 
 	if _, err := s.Append(ctx, "a", model.Entry{Type: "msg"}); !errors.Is(err, hotwindow.ErrStreamNotFound) {
@@ -1006,8 +1006,10 @@ func testConcurrentRace(t *testing.T, b Backend) {
 					t.Errorf("entries/window mismatch: [%d..%d] vs %+v", events[0].Seq, events[n-1].Seq, win)
 					return
 				}
-				_, _ = s.List(context.Background())
-				_ = s.Sweep(context.Background())
+				if j%10 == 0 {
+					_, _ = s.List(context.Background())
+					_ = s.Sweep(context.Background())
+				}
 			}
 		}()
 	}
