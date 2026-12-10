@@ -74,11 +74,11 @@ func TestLeaseReplacesIdleTimeout(t *testing.T) {
 	closeBroker(t, b)
 	const sid = "lease"
 
-	sub, err := b.Subscribe(ctx, sid, model.Cursor{})
+	sub, err := subscribe(ctx, b, sid, model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer sub.Cancel()
+	defer sub.Close()
 	for _, req := range []model.HeartbeatRequest{{}, {RunID: "run_a", LeaseTTLMs: -1}} {
 		if _, err := b.Heartbeat(ctx, sid, req); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("Heartbeat(%+v): want ErrInvalidInput, got %v", req, err)
@@ -132,11 +132,11 @@ func TestIdleRunIsSealedWithRunFailed(t *testing.T) {
 	closeBroker(t, b)
 	const sid = "seal"
 
-	sub, err := b.Subscribe(ctx, sid, model.Cursor{})
+	sub, err := subscribe(ctx, b, sid, model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer sub.Cancel()
+	defer sub.Close()
 
 	mustPublish(t, b, sid, ev(model.TypeRunStarted, ""))
 	for i := 0; i < 20; i++ {
@@ -176,11 +176,11 @@ func TestHydratedActiveRunKeepsItsIdleDeadline(t *testing.T) {
 
 	b := New(store, Config{SweepInterval: 5 * time.Millisecond})
 	closeBroker(t, b)
-	sub, err := b.Subscribe(ctx, "resumed", model.Cursor{})
+	sub, err := subscribe(ctx, b, "resumed", model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer sub.Cancel()
+	defer sub.Close()
 
 	if got := recvEvent(t, sub); got.Seq != 1 || got.Type != model.TypeRunStarted {
 		t.Fatalf("want the replayed run_started, got %+v", got)

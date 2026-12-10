@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,45 +66,52 @@ func BenchmarkHotwindowAppendEvict(b *testing.B) {
 	entry := model.Entry{Type: "assistant_delta", Payload: json.RawMessage(`{"text":"some streaming token chunk payload here"}`)}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, _, _, err := store.Append(ctx, "evict", entry); err != nil {
+		if _, _, err := store.Append(ctx, "evict", entry); err != nil {
 			b.Fatal(err)
 		}
 	}
 }
 
-func BenchmarkPublishFanout100Subs(b *testing.B) {
-	store := hotwindow.NewMemoryStorage()
-	brk := broker.New(store, broker.Config{SubscriberBufferSize: 1024})
-	defer func() { _ = brk.Close() }()
-	ctx := context.Background()
-	const nSubs = 100
-	var wg sync.WaitGroup
-	subs := make([]*broker.Subscription, nSubs)
-	for i := 0; i < nSubs; i++ {
-		sub, err := brk.Subscribe(ctx, "fan", model.Cursor{})
-		if err != nil {
-			b.Fatal(err)
-		}
-		subs[i] = sub
-		wg.Add(1)
-		go func(s *broker.Subscription) {
-			defer wg.Done()
-			for range s.Events {
+func BenchmarkSSELiveFanout(b *testing.B) {
+	for _, n := range []int{1, 10, 100, 1000} {
+		b.Run(fmt.Sprintf("subs=%d", n), func(b *testing.B) {
+			brk := broker.New(hotwindow.NewMemoryStorage(), broker.Config{})
+			defer func() { _ = brk.Close() }()
+			h := server.NewHandler(brk, server.Config{KeepaliveInterval: time.Hour})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			recs := make([]*fanRecorder, n)
+			var wg sync.WaitGroup
+			for i := range recs {
+				rec := &fanRecorder{connected: make(chan struct{})}
+				recs[i] = rec
+				rctx, rcancel := context.WithCancel(ctx)
+				defer rcancel()
+				r := httptest.NewRequest(http.MethodGet, "/v1/sessions/fan/stream", nil).WithContext(rctx)
+				wg.Add(1)
+				go func() { defer wg.Done(); h.ServeHTTP(rec, r) }()
+				<-rec.connected
 			}
-		}(sub)
+			req := model.PublishRequest{Type: "assistant_delta", Payload: json.RawMessage(`{"text":"hello world token delta"}`)}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := brk.Publish(context.Background(), "fan", req); err != nil {
+					b.Fatal(err)
+				}
+				if (i+1)%32 == 0 || i == b.N-1 {
+					for _, rec := range recs {
+						for rec.seen.Load() < int64(i+1) {
+							runtime.Gosched()
+						}
+					}
+				}
+			}
+			b.StopTimer()
+			cancel()
+			wg.Wait()
+		})
 	}
-	req := model.PublishRequest{Type: "assistant_delta", Payload: json.RawMessage(`{"text":"hello world"}`)}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if _, err := brk.Publish(ctx, "fan", req); err != nil {
-			b.Fatal(err)
-		}
-	}
-	b.StopTimer()
-	for _, s := range subs {
-		s.Cancel()
-	}
-	wg.Wait()
 }
 
 func BenchmarkSSEReplay1000Events(b *testing.B) {
@@ -216,6 +224,27 @@ func BenchmarkHTTPPublishParallel32Sessions(b *testing.B) {
 		}
 	})
 }
+
+type fanRecorder struct {
+	hdr       http.Header
+	seen      atomic.Int64
+	connected chan struct{}
+	once      sync.Once
+}
+
+func (c *fanRecorder) Header() http.Header {
+	if c.hdr == nil {
+		c.hdr = make(http.Header)
+	}
+	return c.hdr
+}
+func (c *fanRecorder) Write(p []byte) (int, error) {
+	c.once.Do(func() { close(c.connected) })
+	c.seen.Add(int64(bytes.Count(p, []byte("id: "))))
+	return len(p), nil
+}
+func (c *fanRecorder) WriteHeader(int) {}
+func (c *fanRecorder) Flush()          {}
 
 type eventCountRecorder struct {
 	hdr        http.Header

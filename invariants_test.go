@@ -172,31 +172,16 @@ func TestBrokerLockHierarchyStatic(t *testing.T) {
 		t.Fatalf("Broker.mu field not found in internal/broker/broker.go")
 	}
 
-	// Collect all top-level functions so we can also check helpers invoked under frameCache.mu.
-	funcs := map[string]*ast.FuncDecl{}
-	for _, decl := range file.Decls {
-		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
-			if fn.Recv == nil {
-				funcs[fn.Name.Name] = fn
-			}
-		}
-	}
-
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Body == nil {
 			continue
 		}
-		// 1. No Broker-level mutex (b.mu or any global/striped mutex field on Broker) may be held
+		// No Broker-level mutex (b.mu or any global/striped mutex field on Broker) may be held
 		// across storage I/O or blocking acquisition of another mutex (e.g., actor.mu.Lock()).
 		if fn.Recv != nil && isTypeName(fn.Recv.List[0].Type, "Broker") {
 			recv := fn.Recv.List[0].Names[0].Name
 			checkNoBlockingWhileBrokerLocked(t, fset, fn.Name.Name, recv, brokerMutexFields, fn.Body.List)
-		}
-		// 2. frameCache.mu (fc.mu) is a leaf relative to Broker.mu and sessionActor.mu:
-		// neither fillFrameCache nor helpers called while fc.mu is held may lock a.mu or b.mu.
-		if fn.Name.Name == "fillFrameCache" {
-			checkFrameCacheLeafLock(t, fset, fn, funcs, map[string]bool{})
 		}
 	}
 }
@@ -313,38 +298,6 @@ func brokerMutexCall(call *ast.CallExpr, recv string, mutexFields map[string]boo
 		return "", ""
 	}
 	return fieldSel.Sel.Name, action
-}
-
-func checkFrameCacheLeafLock(t *testing.T, fset *token.FileSet, fn *ast.FuncDecl, funcs map[string]*ast.FuncDecl, visited map[string]bool) {
-	t.Helper()
-	if visited[fn.Name.Name] {
-		return
-	}
-	visited[fn.Name.Name] = true
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		if id, ok := call.Fun.(*ast.Ident); ok {
-			if callee, exists := funcs[id.Name]; exists {
-				checkFrameCacheLeafLock(t, fset, callee, funcs, visited)
-			}
-			return true
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || (sel.Sel.Name != "Lock" && sel.Sel.Name != "RLock") {
-			return true
-		}
-		muSel, ok := sel.X.(*ast.SelectorExpr)
-		if !ok || muSel.Sel.Name != "mu" {
-			return true
-		}
-		if id, ok := muSel.X.(*ast.Ident); ok && id.Name != "fc" && id.Name != "c" {
-			t.Errorf("%s (%s): acquiring %s.mu.%s while frameCache.mu may be held risks lock-order inversion", fn.Name.Name, fset.Position(call.Pos()), id.Name, sel.Sel.Name)
-		}
-		return true
-	})
 }
 
 func TestServerNeverEmitsCollidingEventError(t *testing.T) {

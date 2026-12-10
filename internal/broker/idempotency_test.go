@@ -17,11 +17,11 @@ func TestIdempotencyKey(t *testing.T) {
 	closeBroker(t, b)
 	const sid = "idem"
 
-	sub, err := b.Subscribe(ctx, sid, model.Cursor{})
+	sub, err := subscribe(ctx, b, sid, model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer sub.Cancel()
+	defer sub.Close()
 
 	keyed := func(key string) model.PublishRequest {
 		req := ev("assistant_delta", textPayload(key))
@@ -54,7 +54,7 @@ func TestIdempotencyKey(t *testing.T) {
 	if res := mustPublish(t, b, sid, keyed("k1")); res.Seq != 4 || res.Deduplicated {
 		t.Fatalf("a key must expire after the window: %+v", res)
 	}
-	if events, _, _ := st.ReadAfter(ctx, sid, 0); len(events) != 4 {
+	if events, _ := readLog(ctx, st, sid, false, 0); len(events) != 4 {
 		t.Fatalf("expected 4 stored events, got %d", len(events))
 	}
 }

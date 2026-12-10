@@ -31,13 +31,13 @@ func TestSessionEpochSurvivesHistoryTTLButRotatesAfterMetaTTL(t *testing.T) {
 	if err := store.Sweep(ctx); err != nil {
 		t.Fatalf("Sweep: %v", err)
 	}
-	sub, err := b.Subscribe(ctx, sid, model.Cursor{Epoch: "ep-1", Seq: 1})
+	sub, err := subscribe(ctx, b, sid, model.Cursor{Epoch: "ep-1", Seq: 1})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	want := model.CursorReset{Reason: model.ResetCursorExpired, RequestedEpoch: "ep-1", RequestedSeq: 1, CurrentEpoch: "ep-1", EarliestSeq: 3, LatestSeq: 2}
-	if d := recv(t, sub, 2*time.Second); d.Kind != model.DeliveryCursorReset || *d.Reset != want {
-		t.Fatalf("after HistoryTTL want reset %+v, got %+v (%+v)", want, d, d.Reset)
+	if d := recv(t, sub, 2*time.Second); d.reset == nil || *d.reset != want {
+		t.Fatalf("after HistoryTTL want reset %+v, got %+v (%+v)", want, d, d.reset)
 	}
 	if res := mustPublish(t, b, sid, ev("msg", textPayload("three"))); res.Seq != 3 || res.Epoch != "ep-1" {
 		t.Fatalf("seq must continue after history eviction: %+v", res)
@@ -45,7 +45,7 @@ func TestSessionEpochSurvivesHistoryTTLButRotatesAfterMetaTTL(t *testing.T) {
 	if got := recvEvent(t, sub); got.Seq != 3 {
 		t.Fatalf("want live event 3, got %+v", got)
 	}
-	sub.Cancel()
+	sub.Close()
 
 	waitFor(t, "idle actor eviction", func() bool { return b.activeActorCount() == 0 })
 
@@ -56,14 +56,14 @@ func TestSessionEpochSurvivesHistoryTTLButRotatesAfterMetaTTL(t *testing.T) {
 	if res := mustPublish(t, b, sid, ev("msg", textPayload("new life"))); res.Epoch != "ep-2" || res.Seq != 1 {
 		t.Fatalf("recreated session must start a new epoch at seq 1: %+v", res)
 	}
-	sub2, err := b.Subscribe(ctx, sid, model.Cursor{Epoch: "ep-1", Seq: 3})
+	sub2, err := subscribe(ctx, b, sid, model.Cursor{Epoch: "ep-1", Seq: 3})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer sub2.Cancel()
+	defer sub2.Close()
 	want = model.CursorReset{Reason: model.ResetEpochMismatch, RequestedEpoch: "ep-1", RequestedSeq: 3, CurrentEpoch: "ep-2", EarliestSeq: 1, LatestSeq: 1}
-	if d := recv(t, sub2, 2*time.Second); d.Kind != model.DeliveryCursorReset || *d.Reset != want {
-		t.Fatalf("after MetaTTL want reset %+v, got %+v (%+v)", want, d, d.Reset)
+	if d := recv(t, sub2, 2*time.Second); d.reset == nil || *d.reset != want {
+		t.Fatalf("after MetaTTL want reset %+v, got %+v (%+v)", want, d, d.reset)
 	}
 	if got := recvEvent(t, sub2); got.Seq != 1 || got.Epoch != "ep-2" {
 		t.Fatalf("want event ep-2:1 after the reset, got %+v", got)
@@ -82,11 +82,11 @@ func TestSubscribedSessionStreamDoesNotExpire(t *testing.T) {
 	b := New(store, Config{SweepInterval: 5 * time.Millisecond})
 	closeBroker(t, b)
 
-	sub, err := b.Subscribe(ctx, "listening", model.Cursor{})
+	sub, err := subscribe(ctx, b, "listening", model.Cursor{})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer sub.Cancel()
+	defer sub.Close()
 
 	clock.Set(t0.Add(2 * time.Hour))
 	time.Sleep(50 * time.Millisecond)

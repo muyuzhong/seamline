@@ -38,14 +38,47 @@ func newSimEnv(t *testing.T, cfg broker.Config) (*broker.Broker, string, *atomic
 	return b, srv.URL, partitioned
 }
 
-func subscribeEvents(t *testing.T, b *broker.Broker, sid string) *broker.Subscription {
+type eventFeed struct {
+	st    *broker.Stream
+	queue []model.Event
+}
+
+func subscribeEvents(t *testing.T, b *broker.Broker, sid string) *eventFeed {
 	t.Helper()
-	sub, err := b.Subscribe(context.Background(), sid, model.Cursor{})
+	st, err := b.OpenStream(context.Background(), sid, model.Cursor{})
 	if err != nil {
-		t.Fatalf("Subscribe: %v", err)
+		t.Fatalf("OpenStream: %v", err)
 	}
-	t.Cleanup(sub.Cancel)
-	return sub
+	t.Cleanup(st.Close)
+	return &eventFeed{st: st}
+}
+
+func (f *eventFeed) next(t *testing.T, ctx context.Context) model.Event {
+	t.Helper()
+	for len(f.queue) == 0 {
+		_, evs, wait, err := f.st.Next(ctx)
+		if err != nil {
+			t.Fatalf("event stream ended: %v", err)
+		}
+		for _, raw := range evs {
+			var e model.Event
+			if err := json.Unmarshal(raw.JSON, &e); err != nil {
+				t.Fatalf("decode %s: %v", raw.JSON, err)
+			}
+			f.queue = append(f.queue, e)
+		}
+		if len(f.queue) > 0 || wait == nil {
+			continue
+		}
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for an event")
+		}
+	}
+	e := f.queue[0]
+	f.queue = f.queue[1:]
+	return e
 }
 
 func startWorker(ctx context.Context, cfg simConfig) <-chan error {
@@ -68,20 +101,13 @@ func waitWorker(t *testing.T, done <-chan error) error {
 	}
 }
 
-func nextOfType(t *testing.T, sub *broker.Subscription, eventType string) model.Event {
+func nextOfType(t *testing.T, f *eventFeed, eventType string) model.Event {
 	t.Helper()
-	deadline := time.After(5 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	for {
-		select {
-		case d, ok := <-sub.Events:
-			if !ok {
-				t.Fatalf("event stream closed: %v", sub.Err())
-			}
-			if d.Event.Type == eventType {
-				return d.Event
-			}
-		case <-deadline:
-			t.Fatalf("timed out waiting for %s", eventType)
+		if e := f.next(t, ctx); e.Type == eventType {
+			return e
 		}
 	}
 }

@@ -68,16 +68,9 @@ func TestEnqueuedWorkerStartsWhenTheActiveRunEnds(t *testing.T) {
 	}
 }
 
-func recvAny(t *testing.T, sub *broker.Subscription) model.Event {
+func recvAny(t *testing.T, f *eventFeed) model.Event {
 	t.Helper()
-	select {
-	case d, ok := <-sub.Events:
-		if !ok {
-			t.Fatalf("event stream closed: %v", sub.Err())
-		}
-		return d.Event
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for an event")
-		return model.Event{}
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return f.next(t, ctx)
 }

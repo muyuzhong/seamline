@@ -72,8 +72,23 @@ func lastOf(evs []model.Event) model.Event {
 	return evs[len(evs)-1]
 }
 
+func readLog(t *testing.T, s *MemoryStorage, id string, commands bool, after uint64) ([]model.Event, model.Window) {
+	t.Helper()
+	win, raws, _, err := s.Read(context.Background(), id, commands, after, 1<<20, nil)
+	if err != nil {
+		t.Fatalf("Read(%s, after=%d): %v", id, after, err)
+	}
+	out := make([]model.Event, len(raws))
+	for i, raw := range raws {
+		if err := json.Unmarshal(raw.JSON, &out[i]); err != nil {
+			t.Fatalf("decode %s: %v", raw.JSON, err)
+		}
+	}
+	return out, win
+}
+
 func (w *writer) append(eventType string, payloadLen int) (model.SessionMeta, error) {
-	_, _, info, err := w.s.Append(context.Background(), w.id, model.Entry{Type: eventType, Payload: payloadOf(payloadLen)})
+	_, info, err := w.s.Append(context.Background(), w.id, model.Entry{Type: eventType, Payload: payloadOf(payloadLen)})
 	return info, err
 }
 
@@ -88,10 +103,8 @@ func (w *writer) must(eventType string, payloadLen int) model.SessionMeta {
 
 func (w *writer) window() (string, model.SessionMeta) {
 	w.t.Helper()
-	events, info, err := w.s.ReadAfter(context.Background(), w.id, 0)
-	if err != nil {
-		w.t.Fatalf("ReadAfter: %v", err)
-	}
+	events, _ := readLog(w.t, w.s, w.id, false, 0)
+	info, _, _ := w.s.Stream(context.Background(), w.id)
 	seqs := make([]string, len(events))
 	for i, ev := range events {
 		seqs[i] = fmt.Sprint(ev.Seq)
@@ -110,15 +123,15 @@ func sweep(t *testing.T, s *MemoryStorage) {
 	}
 }
 
-func TestAppendContractAndReadAfter(t *testing.T) {
+func TestAppendContractAndRead(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	s := NewMemoryStorage(WithEpochSource(fixedEpochs("ep-1")), WithClock(func() time.Time { return now }))
 
-	if _, _, _, err := s.Append(ctx, "a", model.Entry{Type: "msg"}); !errors.Is(err, ErrStreamNotFound) {
+	if _, _, err := s.Append(ctx, "a", model.Entry{Type: "msg"}); !errors.Is(err, ErrStreamNotFound) {
 		t.Fatalf("append before EnsureStream: want ErrStreamNotFound, got %v", err)
 	}
-	if _, _, _, err := s.Append(ctx, "", model.Entry{Type: "msg"}); !errors.Is(err, ErrInvalidSessionID) {
+	if _, _, err := s.Append(ctx, "", model.Entry{Type: "msg"}); !errors.Is(err, ErrInvalidSessionID) {
 		t.Fatalf("empty session: want ErrInvalidSessionID, got %v", err)
 	}
 	info, err := s.EnsureStream(ctx, "a")
@@ -126,7 +139,8 @@ func TestAppendContractAndReadAfter(t *testing.T) {
 		t.Fatalf("new stream: %+v err=%v", info, err)
 	}
 	for want := uint64(1); want <= 5; want++ {
-		res, evs, info, err := s.Append(ctx, "a", model.Entry{Type: "msg", Payload: json.RawMessage(`{"n":1}`)})
+		res, info, err := s.Append(ctx, "a", model.Entry{Type: "msg", Payload: json.RawMessage(`{"n":1}`)})
+		evs, _ := readLog(t, s, "a", false, want-1)
 		ev := lastOf(evs)
 		if err != nil || res.Seq != want || len(evs) != 1 || ev.Seq != want || ev.Epoch != "ep-1" || ev.Type != "msg" || !ev.CreatedAt.Equal(now) || info.LatestSeq != want {
 			t.Fatalf("append %d: res=%+v event=%+v info=%+v err=%v", want, res, ev, info, err)
@@ -136,14 +150,36 @@ func TestAppendContractAndReadAfter(t *testing.T) {
 	if got, info := w.window(); got != "1,2,3,4,5" || info.EarliestSeq != 1 || info.LatestSeq != 5 {
 		t.Fatalf("window = %s (%+v)", got, info)
 	}
-	after3, _, err := s.ReadAfter(ctx, "a", 3)
-	if err != nil || len(after3) != 2 || after3[0].Seq != 4 {
-		t.Fatalf("ReadAfter(3) = %+v err=%v", after3, err)
+	if after3, _ := readLog(t, s, "a", false, 3); len(after3) != 2 || after3[0].Seq != 4 {
+		t.Fatalf("Read after 3 = %+v", after3)
 	}
-	if _, _, err := s.ReadAfter(ctx, "missing", 0); !errors.Is(err, ErrStreamNotFound) {
-		t.Fatalf("ReadAfter missing: want ErrStreamNotFound, got %v", err)
+	if _, part, behind, _ := s.Read(ctx, "a", false, 0, 2, nil); len(part) != 2 || part[1].Seq != 2 || behind != nil {
+		t.Fatalf("a limited Read must stop at the limit without a wait channel: %+v wait=%v", part, behind)
 	}
-	if again, _ := s.EnsureStream(ctx, "a"); again.Epoch != "ep-1" || again.LatestSeq != 5 {
+	_, _, wait, err := s.Read(ctx, "a", false, 5, 16, nil)
+	if err != nil || wait == nil {
+		t.Fatalf("a caught-up Read must return a wait channel: err=%v", err)
+	}
+	if _, _, err := s.AppendCommand(ctx, "a", model.Entry{Type: model.TypeSteer}); !errors.Is(err, ErrNoActiveRun) {
+		t.Fatalf("want ErrNoActiveRun, got %v", err)
+	}
+	select {
+	case <-wait:
+		t.Fatalf("a refused write must not wake readers")
+	default:
+	}
+	if _, _, err := s.Append(ctx, "a", model.Entry{Type: "msg"}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	select {
+	case <-wait:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("an append must close the wait channel")
+	}
+	if _, _, _, err := s.Read(ctx, "missing", false, 0, 1, nil); !errors.Is(err, ErrStreamNotFound) {
+		t.Fatalf("Read missing: want ErrStreamNotFound, got %v", err)
+	}
+	if again, _ := s.EnsureStream(ctx, "a"); again.Epoch != "ep-1" || again.LatestSeq != 6 {
 		t.Fatalf("EnsureStream on an existing stream must keep it: %+v", again)
 	}
 }
@@ -200,11 +236,14 @@ func TestRunGuardAndFencing(t *testing.T) {
 		{"assistant_delta", "run_a", ErrRunMismatch, "", ""},
 	}
 	for i, st := range steps {
-		_, evs, info, err := w.s.Append(ctx, w.id, model.Entry{Type: st.eventType, RunID: st.runID})
+		res, info, err := w.s.Append(ctx, w.id, model.Entry{Type: st.eventType, RunID: st.runID})
+		var ev model.Event
 		if err != nil {
 			info, _, _ = w.s.Stream(ctx, w.id)
+		} else {
+			evs, _ := readLog(t, w.s, w.id, false, res.Seq-1)
+			ev = lastOf(evs)
 		}
-		ev := lastOf(evs)
 		if !errors.Is(err, st.err) || ev.RunID != st.stamped || info.ActiveRunID != st.active {
 			t.Fatalf("step %d (%s run_id=%q): err=%v stamped=%q active=%q, want err=%v stamped=%q active=%q",
 				i+1, st.eventType, st.runID, err, ev.RunID, info.ActiveRunID, st.err, st.stamped, st.active)
@@ -221,14 +260,18 @@ func TestCommandLog(t *testing.T) {
 	s := NewMemoryStorage(WithRetention(Retention{MaxActiveRunBytes: runSize(model.TypeRunStarted, 2) + 2*runSize(model.TypeSteer, 100)}))
 	w := newWriter(t, s, "cmd")
 	command := func(cmdType, runID string) (model.Event, error) {
-		_, evs, _, err := s.AppendCommand(ctx, w.id, model.Entry{Type: cmdType, RunID: runID, Payload: payloadOf(100)})
-		return lastOf(evs), err
+		res, _, err := s.AppendCommand(ctx, w.id, model.Entry{Type: cmdType, RunID: runID, Payload: payloadOf(100)})
+		if err != nil {
+			return model.Event{}, err
+		}
+		cmds, _ := readLog(t, s, w.id, true, res.Seq-1)
+		return lastOf(cmds), nil
 	}
 
 	if _, err := command(model.TypeCancel, ""); !errors.Is(err, ErrNoActiveRun) {
 		t.Fatalf("a command needs an active run, got %v", err)
 	}
-	if _, _, _, err := s.Append(ctx, w.id, model.Entry{Type: model.TypeRunStarted, RunID: "run_a", Payload: payloadOf(2)}); err != nil {
+	if _, _, err := s.Append(ctx, w.id, model.Entry{Type: model.TypeRunStarted, RunID: "run_a", Payload: payloadOf(2)}); err != nil {
 		t.Fatalf("run_started: %v", err)
 	}
 	for _, runID := range []string{"run_a", ""} {
@@ -245,19 +288,18 @@ func TestCommandLog(t *testing.T) {
 	if ev, err := command(model.TypeCancel, ""); err != nil || ev.Seq != 3 {
 		t.Fatalf("cancel must be exempt from the quota: %+v err=%v", ev, err)
 	}
-	if _, _, _, err := s.Append(ctx, w.id, model.Entry{Type: "d", RunID: "run_a", Payload: payloadOf(2)}); !errors.Is(err, ErrActiveRunQuotaExceeded) {
+	if _, _, err := s.Append(ctx, w.id, model.Entry{Type: "d", RunID: "run_a", Payload: payloadOf(2)}); !errors.Is(err, ErrActiveRunQuotaExceeded) {
 		t.Fatalf("pending commands count against the run's events, got %v", err)
 	}
-	cmds, info, err := s.ReadCommandsAfter(ctx, w.id, 1)
-	if err != nil || len(cmds) != 2 || cmds[0].Seq != 2 || info.CommandEarliestSeq != 1 || info.CommandLatestSeq != 3 {
-		t.Fatalf("ReadCommandsAfter(1) = %+v %+v err=%v", cmds, info, err)
+	if cmds, win := readLog(t, s, w.id, true, 1); len(cmds) != 2 || cmds[0].Seq != 2 || win.EarliestSeq != 1 || win.LatestSeq != 3 {
+		t.Fatalf("commands after 1 = %+v %+v", cmds, win)
 	}
 
-	_, _, info, err = s.Append(ctx, w.id, model.Entry{Type: model.TypeRunFinished, RunID: "run_a", Payload: payloadOf(2)})
+	_, info, err := s.Append(ctx, w.id, model.Entry{Type: model.TypeRunFinished, RunID: "run_a", Payload: payloadOf(2)})
 	if err != nil || info.CommandEarliestSeq != 4 || info.CommandLatestSeq != 3 {
 		t.Fatalf("the end of a run must drop its commands and keep the counter: %+v err=%v", info, err)
 	}
-	if cmds, _, _ := s.ReadCommandsAfter(ctx, w.id, 0); len(cmds) != 0 {
+	if cmds, _ := readLog(t, s, w.id, true, 0); len(cmds) != 0 {
 		t.Fatalf("commands of a finished run must be gone: %+v", cmds)
 	}
 	if _, err := command(model.TypeCancel, "run_a"); !errors.Is(err, ErrNoActiveRun) {
@@ -275,7 +317,7 @@ func TestApprovalGate(t *testing.T) {
 	w := newWriter(t, s, "gate")
 	appendEvent := func(e model.Entry) model.SessionMeta {
 		t.Helper()
-		_, _, info, err := s.Append(ctx, w.id, e)
+		_, info, err := s.Append(ctx, w.id, e)
 		if err != nil {
 			t.Fatalf("append %s %s: %v", e.Type, e.InterruptID, err)
 		}
@@ -286,7 +328,7 @@ func TestApprovalGate(t *testing.T) {
 		return appendEvent(model.Entry{Type: model.TypeApprovalRequested, RunID: runID, InterruptID: id})
 	}
 	resolve := func(id string) (model.SessionMeta, error) {
-		_, _, info, err := s.AppendCommand(ctx, w.id, model.Entry{Type: model.TypeApprovalResolved, InterruptID: id, Payload: payloadOf(200)})
+		_, info, err := s.AppendCommand(ctx, w.id, model.Entry{Type: model.TypeApprovalResolved, InterruptID: id, Payload: payloadOf(200)})
 		return info, err
 	}
 
@@ -301,7 +343,7 @@ func TestApprovalGate(t *testing.T) {
 	if again, _, _ := s.Stream(ctx, w.id); again.PendingInterruptIDs[0] != "call_1" {
 		t.Fatalf("meta must not alias the pending set: %+v", again)
 	}
-	if _, _, _, err := s.AppendCommand(ctx, w.id, model.Entry{Type: model.TypeSteer, Payload: payloadOf(400)}); !errors.Is(err, ErrActiveRunQuotaExceeded) {
+	if _, _, err := s.AppendCommand(ctx, w.id, model.Entry{Type: model.TypeSteer, Payload: payloadOf(400)}); !errors.Is(err, ErrActiveRunQuotaExceeded) {
 		t.Fatalf("want the quota to reject a steer, got %v", err)
 	}
 	if info, err := resolve("call_1"); err != nil || info.State != model.StateWaitingApproval || !slices.Equal(info.PendingInterruptIDs, []string{"call_2"}) {
@@ -325,7 +367,7 @@ func TestApprovalGate(t *testing.T) {
 	if _, err := resolve("call_1"); !errors.Is(err, ErrNoActiveRun) {
 		t.Fatalf("a late resolution must find no run, got %v", err)
 	}
-	if _, _, _, err := s.Append(ctx, w.id, model.Entry{Type: model.TypeApprovalRequested, InterruptID: "call_x"}); !errors.Is(err, ErrNoActiveRun) {
+	if _, _, err := s.Append(ctx, w.id, model.Entry{Type: model.TypeApprovalRequested, InterruptID: "call_x"}); !errors.Is(err, ErrNoActiveRun) {
 		t.Fatalf("approval_requested outside a run must be rejected with ErrNoActiveRun, got %v", err)
 	}
 }
@@ -341,7 +383,7 @@ func TestLeaseRenewal(t *testing.T) {
 	}
 	publish := func(eventType, runID string) model.SessionMeta {
 		t.Helper()
-		_, _, info, err := s.Append(ctx, w.id, model.Entry{Type: eventType, RunID: runID})
+		_, info, err := s.Append(ctx, w.id, model.Entry{Type: eventType, RunID: runID})
 		if err != nil {
 			t.Fatalf("append %s: %v", eventType, err)
 		}
@@ -370,7 +412,7 @@ func TestLeaseRenewal(t *testing.T) {
 		t.Fatalf("a heartbeat must lease the run without a seq or an updated_at change: %+v err=%v", info, err)
 	}
 	clock.Set(t0.Add(10 * time.Second))
-	if _, _, _, err := s.Append(ctx, w.id, model.Entry{Type: "note"}); !errors.Is(err, ErrRunMismatch) {
+	if _, _, err := s.Append(ctx, w.id, model.Entry{Type: "note"}); !errors.Is(err, ErrRunMismatch) {
 		t.Fatalf("an unfenced event on a fenced run must be rejected with ErrRunMismatch, got %v", err)
 	}
 	if again, _, _ := s.Stream(ctx, w.id); !expiresAt(again).Equal(t0.Add(31 * time.Second)) {
@@ -389,8 +431,13 @@ func TestInterruptPreemptsTheActiveRunInOneCommit(t *testing.T) {
 	s := NewMemoryStorage(WithRetention(Retention{MaxActiveRunBytes: 1000}))
 	w := newWriter(t, s, "preempt")
 	appendEvent := func(e model.Entry) ([]model.Event, model.SessionMeta, error) {
-		_, evs, info, err := s.Append(ctx, w.id, e)
-		return evs, info, err
+		before, _, _ := s.Stream(ctx, w.id)
+		_, info, err := s.Append(ctx, w.id, e)
+		if err != nil {
+			return nil, info, err
+		}
+		evs, _ := readLog(t, s, w.id, false, before.LatestSeq)
+		return evs, info, nil
 	}
 	start := func(runID string, policy model.RunPolicy, payloadLen int) model.Entry {
 		return model.Entry{Type: model.TypeRunStarted, RunID: runID, RunPolicy: policy, Payload: payloadOf(payloadLen)}
@@ -407,7 +454,7 @@ func TestInterruptPreemptsTheActiveRunInOneCommit(t *testing.T) {
 	mustAppend(model.Entry{Type: model.TypeRunStarted, RunID: "run_a"})
 	mustAppend(model.Entry{Type: "d", RunID: "run_a", Payload: payloadOf(300)})
 	mustAppend(model.Entry{Type: model.TypeApprovalRequested, RunID: "run_a", InterruptID: "call_1"})
-	if _, _, _, err := s.AppendCommand(ctx, w.id, model.Entry{Type: model.TypeSteer, Payload: payloadOf(100)}); err != nil {
+	if _, _, err := s.AppendCommand(ctx, w.id, model.Entry{Type: model.TypeSteer, Payload: payloadOf(100)}); err != nil {
 		t.Fatalf("steer: %v", err)
 	}
 	if _, err := s.RenewLease(ctx, w.id, "run_a", time.Minute); err != nil {
@@ -619,20 +666,20 @@ func TestAppendCopiesPayload(t *testing.T) {
 		t.Fatalf("EnsureStream: %v", err)
 	}
 	payload := json.RawMessage(`{"text":"original"}`)
-	if _, _, _, err := s.Append(ctx, "copy", model.Entry{Type: model.TypeRunStarted, Payload: payload}); err != nil {
+	if _, _, err := s.Append(ctx, "copy", model.Entry{Type: model.TypeRunStarted, Payload: payload}); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 	payload[0] = 'X'
-	got, _, _ := s.ReadAfter(ctx, "copy", 0)
+	got, _ := readLog(t, s, "copy", false, 0)
 	if string(got[0].Payload) != `{"text":"original"}` {
 		t.Fatalf("stored payload mutated via input buffer: %s", got[0].Payload)
 	}
 	cmdPayload := json.RawMessage(`{"text":"steer"}`)
-	if _, _, _, err := s.AppendCommand(ctx, "copy", model.Entry{Type: model.TypeSteer, Payload: cmdPayload}); err != nil {
+	if _, _, err := s.AppendCommand(ctx, "copy", model.Entry{Type: model.TypeSteer, Payload: cmdPayload}); err != nil {
 		t.Fatalf("AppendCommand: %v", err)
 	}
 	cmdPayload[0] = 'Y'
-	cmds, _, _ := s.ReadCommandsAfter(ctx, "copy", 0)
+	cmds, _ := readLog(t, s, "copy", true, 0)
 	if string(cmds[0].Payload) != `{"text":"steer"}` {
 		t.Fatalf("stored command payload mutated via input buffer: %s", cmds[0].Payload)
 	}
@@ -663,9 +710,9 @@ func TestConcurrentRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				events, info, err := s.ReadAfter(context.Background(), w.id, 0)
+				win, events, _, err := s.Read(context.Background(), w.id, false, 0, 1<<20, nil)
 				if err != nil {
-					t.Errorf("ReadAfter: %v", err)
+					t.Errorf("Read: %v", err)
 					return
 				}
 				for k := 1; k < len(events); k++ {
@@ -674,8 +721,8 @@ func TestConcurrentRace(t *testing.T) {
 						return
 					}
 				}
-				if n := len(events); n > 0 && events[n-1].Seq != info.LatestSeq {
-					t.Errorf("window/info mismatch: last=%d latest=%d", events[n-1].Seq, info.LatestSeq)
+				if n := len(events); n > 0 && (events[0].Seq != win.EarliestSeq || events[n-1].Seq != win.LatestSeq) {
+					t.Errorf("entries/window mismatch: [%d..%d] vs %+v", events[0].Seq, events[n-1].Seq, win)
 					return
 				}
 				_, _ = s.List(context.Background())
@@ -700,37 +747,17 @@ func TestOversizedNewestEventIsKept(t *testing.T) {
 	}
 }
 
-func TestRingBufferWrapAroundAndVisitAfter(t *testing.T) {
-	// Keep ~10 events in a ring buffer of cap 16 and churn 50 events so head wraps multiple times.
+func TestRingBufferWrapAround(t *testing.T) {
 	s := NewMemoryStorage(WithRetention(Retention{MaxHistoryBytes: 10 * size("msg", 10)}))
 	w := newWriter(t, s, "wrap")
 	for i := 1; i <= 50; i++ {
 		w.must("msg", 10)
 	}
-	events, meta, err := s.ReadAfter(context.Background(), "wrap", 0)
-	if err != nil {
-		t.Fatalf("ReadAfter: %v", err)
+	if got, win := w.window(); got != "41,42,43,44,45,46,47,48,49,50" || win.EarliestSeq != 41 || win.LatestSeq != 50 {
+		t.Fatalf("wrapped window = %s %+v", got, win)
 	}
-	if len(events) != 10 || events[0].Seq != 41 || events[9].Seq != 50 || meta.EarliestSeq != 41 || meta.LatestSeq != 50 {
-		t.Fatalf("wrapped ReadAfter = len %d [%d..%d] meta=%+v", len(events), events[0].Seq, events[len(events)-1].Seq, meta)
-	}
-
-	var visited []uint64
-	err = s.VisitAfter(context.Background(), "wrap", 43, false, func(m model.SessionMeta, p1, p2 []model.Event) {
-		if m.EarliestSeq != 41 || m.LatestSeq != 50 {
-			t.Fatalf("VisitAfter meta = %+v", m)
-		}
-		for _, ev := range p1 {
-			visited = append(visited, ev.Seq)
-		}
-		for _, ev := range p2 {
-			visited = append(visited, ev.Seq)
-		}
-	})
-	if err != nil {
-		t.Fatalf("VisitAfter: %v", err)
-	}
-	if !slices.Equal(visited, []uint64{44, 45, 46, 47, 48, 49, 50}) {
-		t.Fatalf("VisitAfter(43) = %v, want [44..50]", visited)
+	_, part, wait, err := s.Read(context.Background(), "wrap", false, 43, 3, nil)
+	if err != nil || len(part) != 3 || part[0].Seq != 44 || part[2].Seq != 46 || wait != nil {
+		t.Fatalf("Read(after=43, limit=3) = %+v wait=%v err=%v", part, wait, err)
 	}
 }
