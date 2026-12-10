@@ -26,6 +26,7 @@ var (
 	preemptedPayload          = json.RawMessage(`{"reason":"preempted"}`)
 	idleTimeoutPayload        = json.RawMessage(`{"reason":"idle_timeout"}`)
 	workerLostPayload         = json.RawMessage(`{"reason":"worker_lost"}`)
+	parentEndedPayload        = json.RawMessage(`{"reason":"parent_ended"}`)
 )
 
 const (
@@ -89,20 +90,26 @@ type (
 		idemQ                 []idemOrder
 		wake                  chan struct{}
 	}
+	run struct {
+		id, parent            string
+		start                 uint64
+		pending               []string
+		lease                 time.Duration
+		leaseUntil, updatedAt time.Time
+	}
 	stream struct {
 		mu                              sync.RWMutex
 		wakeMu                          sync.Mutex // lets RLock readers create a wake channel; writers hold mu exclusively and skip it
 		deleted                         bool
 		limits                          Retention
-		epoch, runID                    string
+		epoch                           string
 		events, commands                orderedLog
 		state                           model.SessionState
-		runStart, lastStart, lastEnd    uint64
+		runs                            []*run // runs[0] is the root and every run follows its parent
+		lastStart, lastEnd              uint64
 		runBytes                        int64
-		pending                         []string
 		queue                           []*ticket
-		lease                           time.Duration
-		leaseUntil, lastEndedAt         time.Time
+		lastEndedAt                     time.Time
 		createdAt, updatedAt, touchedAt time.Time
 	}
 	MemoryStorage struct {
@@ -130,8 +137,8 @@ func (r Retention) normalized() Retention {
 	}
 }
 
-func sizeOf(typ, runID, intrID string, payload []byte) int64 {
-	return int64(len(payload)+len(typ)+len(runID)+len(intrID)) + eventOverheadBytes
+func sizeOf(e model.Entry) int64 {
+	return int64(len(e.Payload)+len(e.Type)+len(e.RunID)+len(e.ParentRunID)+len(e.InterruptID)) + eventOverheadBytes
 }
 
 func (l *orderedLog) earliest() uint64 {
@@ -142,7 +149,7 @@ func (l *orderedLog) earliest() uint64 {
 }
 
 func (l *orderedLog) push(epoch string, e model.Entry, size int64, now time.Time) uint64 {
-	ev := model.Event{Seq: l.top + 1, Epoch: epoch, Type: e.Type, RunID: e.RunID, InterruptID: e.InterruptID, Payload: e.Payload, CreatedAt: now.UTC()}
+	ev := model.Event{Seq: l.top + 1, Epoch: epoch, Type: e.Type, RunID: e.RunID, ParentRunID: e.ParentRunID, InterruptID: e.InterruptID, Payload: e.Payload, CreatedAt: now.UTC()}
 	if l.count == len(l.buf) {
 		l.grow()
 	}
@@ -244,27 +251,75 @@ func (l *orderedLog) rememberIdem(key string, seq uint64, now time.Time, ttl tim
 	l.idemQ = append(l.idemQ, idemOrder{key: key, expiresAt: exp})
 }
 
-func (s *stream) meta(id string) model.SessionMeta {
-	state := s.state
-	if len(s.pending) > 0 {
-		state = model.StateWaitingApproval
+func (r *run) leaseInfo() *model.Lease {
+	if r.leaseUntil.IsZero() {
+		return nil
 	}
-	var queued []string
-	for _, t := range s.queue {
-		queued = append(queued, t.entry.RunID)
-	}
-	var lease *model.Lease
-	if !s.leaseUntil.IsZero() {
-		lease = &model.Lease{TTLMs: s.lease.Milliseconds(), ExpiresAt: s.leaseUntil.UTC()}
-	}
-	return model.SessionMeta{
-		SessionID: id, Epoch: s.epoch, State: state, EarliestSeq: s.events.earliest(), LatestSeq: s.events.top,
-		ActiveRunStartSeq: s.runStart, ActiveRunID: s.runID, PendingInterruptIDs: slices.Clone(s.pending), QueuedRunIDs: queued, Lease: lease,
-		CommandEarliestSeq: s.commands.earliest(), CommandLatestSeq: s.commands.top, CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
-	}
+	return &model.Lease{TTLMs: r.lease.Milliseconds(), ExpiresAt: r.leaseUntil.UTC()}
 }
 
-func (s *stream) mark() mark { return mark{s.events.top, s.commands.top, s.runStart != 0} }
+func (s *stream) meta(id string) model.SessionMeta {
+	m := model.SessionMeta{
+		SessionID: id, Epoch: s.epoch, State: s.state, EarliestSeq: s.events.earliest(), LatestSeq: s.events.top,
+		CommandEarliestSeq: s.commands.earliest(), CommandLatestSeq: s.commands.top, CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
+	}
+	for i, r := range s.runs {
+		m.PendingInterruptIDs = append(m.PendingInterruptIDs, r.pending...)
+		if i == 0 {
+			m.ActiveRunStartSeq, m.ActiveRunID, m.Lease = r.start, r.id, r.leaseInfo()
+		} else {
+			m.SubRuns = append(m.SubRuns, model.SubRun{RunID: r.id, ParentRunID: r.parent, StartSeq: r.start, Lease: r.leaseInfo()})
+		}
+	}
+	if len(m.PendingInterruptIDs) > 0 {
+		m.State = model.StateWaitingApproval
+	}
+	for _, t := range s.queue {
+		m.QueuedRunIDs = append(m.QueuedRunIDs, t.entry.RunID)
+	}
+	return m
+}
+
+func (s *stream) mark() mark { return mark{s.events.top, s.commands.top, len(s.runs) > 0} }
+
+func (s *stream) rootStart() uint64 {
+	if len(s.runs) == 0 {
+		return 0
+	}
+	return s.runs[0].start
+}
+
+func (s *stream) find(id string) *run {
+	for _, r := range s.runs {
+		if r.id == id {
+			return r
+		}
+	}
+	return nil
+}
+
+func (s *stream) holder(interruptID string) *run {
+	for _, r := range s.runs {
+		if slices.Contains(r.pending, interruptID) {
+			return r
+		}
+	}
+	return nil
+}
+
+func (s *stream) subtree(r *run) []*run {
+	tree := []*run{r}
+	for _, c := range s.runs[slices.Index(s.runs, r)+1:] {
+		if slices.ContainsFunc(tree, func(p *run) bool { return p.id == c.parent }) {
+			tree = append(tree, c)
+		}
+	}
+	return tree
+}
+
+func (s *stream) fits(size int64) bool {
+	return s.runBytes+s.commands.bytes+size <= s.limits.MaxActiveRunBytes
+}
 
 func (t *ticket) settle(res model.PublishResult, err error) {
 	t.res, t.err = res, err
@@ -272,7 +327,7 @@ func (t *ticket) settle(res model.PublishResult, err error) {
 }
 
 func (s *stream) enqueue(e model.Entry) (*ticket, error) {
-	if e.RunID == s.runID {
+	if s.find(e.RunID) != nil {
 		return nil, ErrActiveRunExists
 	}
 	t := &ticket{entry: e, done: make(chan struct{})}
@@ -290,7 +345,7 @@ func (s *stream) enqueue(e model.Entry) (*ticket, error) {
 }
 
 func (s *stream) startQueued(now time.Time) {
-	for s.runStart == 0 && len(s.queue) > 0 {
+	for len(s.runs) == 0 && len(s.queue) > 0 {
 		t := s.queue[0]
 		s.queue = slices.Delete(s.queue, 0, 1)
 		t.settle(s.append(t.entry, now))
@@ -316,15 +371,17 @@ func (s *stream) await(ctx context.Context, t *ticket) (model.PublishResult, err
 	return t.res, t.err
 }
 
-func (s *stream) expired(now time.Time, idleTimeout time.Duration) (json.RawMessage, bool) {
-	switch {
-	case s.runStart == 0:
-		return nil, false
-	case !s.leaseUntil.IsZero():
-		return workerLostPayload, !now.Before(s.leaseUntil)
-	default:
-		return idleTimeoutPayload, !now.Before(s.updatedAt.Add(idleTimeout))
+func (s *stream) expired(now time.Time, idleTimeout time.Duration) (*run, json.RawMessage) {
+	for _, r := range s.runs {
+		deadline, reason := r.updatedAt.Add(idleTimeout), idleTimeoutPayload
+		if !r.leaseUntil.IsZero() {
+			deadline, reason = r.leaseUntil, workerLostPayload
+		}
+		if !now.Before(deadline) {
+			return r, reason
+		}
 	}
+	return nil, nil
 }
 
 func (s *stream) log(commands bool) *orderedLog {
@@ -343,46 +400,64 @@ func (s *stream) waiter(l *orderedLog) <-chan struct{} {
 	return l.wake
 }
 
-func (s *stream) target(runID string) error {
-	if s.runStart == 0 {
-		return ErrNoActiveRun
+func (s *stream) target(runID string) (*run, error) {
+	if len(s.runs) == 0 {
+		return nil, ErrNoActiveRun
 	}
-	if runID != "" && runID != s.runID {
-		return ErrRunMismatch
+	if runID == "" {
+		return s.runs[0], nil
 	}
-	return nil
+	if r := s.find(runID); r != nil {
+		return r, nil
+	}
+	return nil, ErrRunMismatch
 }
 
 func (s *stream) validateRunStart(e model.Entry) error {
-	if s.runStart == 0 {
+	if e.ParentRunID != "" {
+		switch {
+		case len(s.runs) == 0:
+			return ErrNoActiveRun
+		case s.find(e.ParentRunID) == nil:
+			return ErrRunMismatch
+		case s.find(e.RunID) != nil:
+			return ErrActiveRunExists
+		}
 		return nil
 	}
-	if e.RunPolicy != model.RunPolicyInterrupt || e.RunID == s.runID {
+	if len(s.runs) == 0 {
+		return nil
+	}
+	switch root := s.runs[0]; {
+	case e.RunPolicy != model.RunPolicyInterrupt || e.RunID == root.id:
 		return ErrActiveRunExists
-	}
-	if s.runID == "" {
+	case root.id == "":
 		return ErrRunNotInterruptible
-	}
-	if sizeOf(e.Type, e.RunID, e.InterruptID, e.Payload) > s.limits.MaxActiveRunBytes {
+	case sizeOf(e) > s.limits.MaxActiveRunBytes:
 		return ErrActiveRunQuotaExceeded
 	}
 	return nil
 }
 
-func (s *stream) validateAppend(e model.Entry) error {
-	if e.Type == model.TypeRunStarted {
-		return s.validateRunStart(e)
-	}
-	if s.runStart == 0 {
-		if e.RunID != "" || model.IsLifecycleEvent(e.Type) {
-			return ErrNoActiveRun
+func (s *stream) validateAppend(e model.Entry) (*run, error) {
+	switch {
+	case e.Type == model.TypeRunStarted:
+		return nil, s.validateRunStart(e)
+	case len(s.runs) > 0:
+		r := s.find(e.RunID)
+		if r == nil {
+			return nil, ErrRunMismatch
 		}
-		return nil
+		if e.Type == model.TypeApprovalRequested {
+			if h := s.holder(e.InterruptID); h != nil && h != r {
+				return nil, ErrRunMismatch
+			}
+		}
+		return r, nil
+	case e.RunID != "" || model.IsLifecycleEvent(e.Type):
+		return nil, ErrNoActiveRun
 	}
-	if e.RunID != s.runID {
-		return ErrRunMismatch
-	}
-	return nil
+	return nil, nil
 }
 
 func (s *stream) append(e model.Entry, now time.Time) (model.PublishResult, error) {
@@ -390,13 +465,20 @@ func (s *stream) append(e model.Entry, now time.Time) (model.PublishResult, erro
 		s.touchedAt = now
 		return model.PublishResult{Epoch: s.epoch, Seq: seq, Deduplicated: true}, nil
 	}
-	if err := s.validateAppend(e); err != nil {
+	r, err := s.validateAppend(e)
+	if err != nil {
 		return model.PublishResult{}, err
 	}
-	if e.Type == model.TypeRunStarted && s.runStart != 0 {
-		_, _ = s.commit(model.Entry{Type: model.TypeRunInterrupted, RunID: s.runID, Payload: preemptedPayload}, now)
+	var seq uint64
+	_, terminal := model.TerminalState(e.Type)
+	switch {
+	case terminal:
+		seq = s.end(r, e, now)
+	case e.Type == model.TypeRunStarted:
+		seq, err = s.start(e, now)
+	default:
+		seq, err = s.commit(r, e, now)
 	}
-	seq, err := s.commit(e, now)
 	if err != nil {
 		return model.PublishResult{}, err
 	}
@@ -404,36 +486,77 @@ func (s *stream) append(e model.Entry, now time.Time) (model.PublishResult, erro
 	return model.PublishResult{Epoch: s.epoch, Seq: seq}, nil
 }
 
-func (s *stream) commit(e model.Entry, now time.Time) (uint64, error) {
-	if s.runStart != 0 {
-		e.RunID = s.runID
+func (s *stream) start(e model.Entry, now time.Time) (uint64, error) {
+	if e.ParentRunID == "" && len(s.runs) > 0 {
+		root := s.runs[0]
+		s.end(root, model.Entry{Type: model.TypeRunInterrupted, RunID: root.id, Payload: preemptedPayload}, now)
 	}
-	sz := sizeOf(e.Type, e.RunID, e.InterruptID, e.Payload)
-	terminal, isTerminal := model.TerminalState(e.Type)
-	over := s.runStart != 0 && !isTerminal && s.runBytes+sz+s.commands.bytes > s.limits.MaxActiveRunBytes
-	if over || (s.runStart == 0 && e.Type == model.TypeRunStarted && sz > s.limits.MaxActiveRunBytes) {
+	if !s.fits(sizeOf(e)) {
 		return 0, ErrActiveRunQuotaExceeded
 	}
-	seq := s.events.push(s.epoch, e, sz, now)
-	switch {
-	case s.runStart == 0 && e.Type == model.TypeRunStarted:
-		s.state, s.runID, s.runStart, s.runBytes = model.StateRunning, e.RunID, seq, sz
-	case s.runStart != 0 && isTerminal:
-		s.state, s.lastStart, s.lastEnd, s.lastEndedAt = terminal, s.runStart, seq, now
-		s.runID, s.runStart, s.runBytes, s.pending, s.lease, s.leaseUntil = "", 0, 0, nil, 0, time.Time{}
+	r := &run{id: e.RunID, parent: e.ParentRunID, updatedAt: now}
+	if r.parent == "" {
+		s.state = model.StateRunning
+	}
+	s.runs = append(s.runs, r)
+	r.start = s.push(e, now)
+	return r.start, nil
+}
+
+func (s *stream) commit(r *run, e model.Entry, now time.Time) (uint64, error) {
+	if r == nil {
+		return s.push(e, now), nil
+	}
+	if !s.fits(sizeOf(e)) {
+		return 0, ErrActiveRunQuotaExceeded
+	}
+	if e.Type == model.TypeApprovalRequested && !slices.Contains(r.pending, e.InterruptID) {
+		r.pending = append(r.pending, e.InterruptID)
+	}
+	if !r.leaseUntil.IsZero() {
+		r.leaseUntil = now.Add(r.lease)
+	}
+	r.updatedAt = now
+	return s.push(e, now), nil
+}
+
+func (s *stream) end(r *run, e model.Entry, now time.Time) uint64 {
+	tree := s.subtree(r)
+	for _, c := range slices.Backward(tree[1:]) {
+		s.push(model.Entry{Type: model.TypeRunInterrupted, RunID: c.id, Payload: parentEndedPayload}, now)
+	}
+	seq := s.push(e, now)
+	s.runs = slices.DeleteFunc(s.runs, func(x *run) bool { return slices.Contains(tree, x) })
+	if len(s.runs) == 0 {
+		s.state, _ = model.TerminalState(e.Type)
+		s.lastStart, s.lastEnd, s.lastEndedAt, s.runBytes = r.start, seq, now, 0
 		s.commands.buf, s.commands.head, s.commands.count, s.commands.bytes = nil, 0, 0, 0
-	case s.runStart != 0:
-		s.runBytes += sz
-		if e.Type == model.TypeApprovalRequested && !slices.Contains(s.pending, e.InterruptID) {
-			s.pending = append(s.pending, e.InterruptID)
-		}
-		if !s.leaseUntil.IsZero() {
-			s.leaseUntil = now.Add(s.lease)
-		}
+	}
+	return seq
+}
+
+func (s *stream) push(e model.Entry, now time.Time) uint64 {
+	size := sizeOf(e)
+	if len(s.runs) > 0 {
+		s.runBytes += size
 	}
 	s.updatedAt, s.touchedAt = now.UTC(), now
-	s.evict(now)
-	return seq, nil
+	return s.events.push(s.epoch, e, size, now)
+}
+
+func (s *stream) commandTarget(e model.Entry) (*run, error) {
+	if e.Type != model.TypeApprovalResolved {
+		return s.target(e.RunID)
+	}
+	h := s.holder(e.InterruptID)
+	if e.RunID == "" && h != nil {
+		return h, nil
+	}
+	r, err := s.target(e.RunID)
+	if err == nil && r != h {
+		return nil, ErrApprovalNotPending
+	}
+	return r, err
 }
 
 func (s *stream) appendCommand(e model.Entry, now time.Time) (model.PublishResult, error) {
@@ -441,20 +564,23 @@ func (s *stream) appendCommand(e model.Entry, now time.Time) (model.PublishResul
 		s.touchedAt = now
 		return model.PublishResult{Epoch: s.epoch, Seq: seq, Deduplicated: true}, nil
 	}
-	if err := s.target(e.RunID); err != nil {
+	r, err := s.commandTarget(e)
+	if err != nil {
 		return model.PublishResult{}, err
 	}
-	if e.Type == model.TypeApprovalResolved && !slices.Contains(s.pending, e.InterruptID) {
-		return model.PublishResult{}, ErrApprovalNotPending
-	}
-	e.RunID = s.runID
-	sz := sizeOf(e.Type, e.RunID, e.InterruptID, e.Payload)
-	if e.Type != model.TypeCancel && e.Type != model.TypeApprovalResolved && s.runBytes+s.commands.bytes+sz > s.limits.MaxActiveRunBytes {
+	e.RunID = r.id
+	if e.Type != model.TypeCancel && e.Type != model.TypeApprovalResolved && !s.fits(sizeOf(e)) {
 		return model.PublishResult{}, ErrActiveRunQuotaExceeded
 	}
-	seq := s.commands.push(s.epoch, e, sz, now)
-	if e.Type == model.TypeApprovalResolved {
-		s.pending = slices.DeleteFunc(s.pending, func(id string) bool { return id == e.InterruptID })
+	seq := s.commands.push(s.epoch, e, sizeOf(e), now)
+	switch e.Type {
+	case model.TypeApprovalResolved:
+		r.pending = slices.DeleteFunc(r.pending, func(id string) bool { return id == e.InterruptID })
+	case model.TypeCancel:
+		for _, c := range s.subtree(r)[1:] {
+			e.RunID = c.id
+			s.commands.push(s.epoch, e, sizeOf(e), now)
+		}
 	}
 	s.commands.rememberIdem(e.IdempotencyKey, seq, now, posOr(e.IdempotencyTTL, s.limits.IdempotencyWindow))
 	s.touchedAt = now
@@ -470,7 +596,7 @@ func (s *stream) evict(now time.Time) {
 }
 
 func (s *stream) evictable(r *record, now time.Time) bool {
-	if s.runStart != 0 && r.seq >= s.runStart {
+	if start := s.rootStart(); start != 0 && r.seq >= start {
 		return false
 	}
 	if s.lastEnd != 0 && r.seq >= s.lastStart && r.seq <= s.lastEnd {
@@ -620,7 +746,8 @@ func (m *MemoryStorage) write(ctx context.Context, id string, e model.Entry, com
 
 func (m *MemoryStorage) release(id string, s *stream, before mark, now time.Time) {
 	s.startQueued(now)
-	if active := s.runStart != 0; active != before.active {
+	s.evict(now)
+	if active := len(s.runs) > 0; active != before.active {
 		if active {
 			m.active.Store(id, s)
 		} else {
@@ -642,15 +769,16 @@ func (m *MemoryStorage) RenewLease(ctx context.Context, id, runID string, ttl ti
 		return model.Lease{}, err
 	}
 	defer s.mu.Unlock()
-	if s.runStart == 0 {
+	if len(s.runs) == 0 {
 		return model.Lease{}, ErrNoActiveRun
 	}
-	if runID == "" || runID != s.runID {
+	r := s.find(runID)
+	if runID == "" || r == nil {
 		return model.Lease{}, ErrRunMismatch
 	}
 	now := m.clock()
-	s.lease, s.leaseUntil, s.touchedAt = ttl, now.Add(ttl), now
-	return model.Lease{TTLMs: ttl.Milliseconds(), ExpiresAt: s.leaseUntil.UTC()}, nil
+	r.lease, r.leaseUntil, s.touchedAt = ttl, now.Add(ttl), now
+	return *r.leaseInfo(), nil
 }
 
 func (m *MemoryStorage) SealExpiredRuns(ctx context.Context, idleTimeout time.Duration) error {
@@ -675,8 +803,8 @@ func (m *MemoryStorage) sealIfExpired(id string, s *stream, idleTimeout time.Dur
 		return
 	}
 	now, before := m.clock(), s.mark()
-	if reason, ok := s.expired(now, idleTimeout); ok {
-		_, _ = s.commit(model.Entry{Type: model.TypeRunFailed, Payload: reason}, now)
+	for r, reason := s.expired(now, idleTimeout); r != nil; r, reason = s.expired(now, idleTimeout) {
+		s.end(r, model.Entry{Type: model.TypeRunFailed, RunID: r.id, Payload: reason}, now)
 	}
 	m.release(id, s, before, now)
 }
@@ -695,7 +823,7 @@ func (m *MemoryStorage) Read(ctx context.Context, id string, commands bool, afte
 		return model.Window{}, dst, nil, ErrStreamNotFound
 	}
 	l := s.log(commands)
-	w := model.Window{Epoch: s.epoch, EarliestSeq: l.earliest(), LatestSeq: l.top, ActiveRunStartSeq: s.runStart}
+	w := model.Window{Epoch: s.epoch, EarliestSeq: l.earliest(), LatestSeq: l.top, ActiveRunStartSeq: s.rootStart()}
 	n := len(dst)
 	dst = l.appendAfter(dst, after, limit)
 	last := after

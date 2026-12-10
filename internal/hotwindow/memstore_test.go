@@ -504,6 +504,218 @@ func TestSealExpiredRuns(t *testing.T) {
 	}
 }
 
+func renderEvents(t *testing.T, s *MemoryStorage, id string, commands bool, after uint64) []string {
+	t.Helper()
+	evs, _ := readLog(t, s, id, commands, after)
+	out := make([]string, len(evs))
+	for i, ev := range evs {
+		out[i] = strings.TrimSpace(fmt.Sprintf("%d %s %s/%s %s%s", ev.Seq, ev.Type, ev.ParentRunID, ev.RunID, ev.InterruptID, string(ev.Payload)))
+	}
+	return out
+}
+
+func subRun(runID, parent string) model.Entry {
+	return model.Entry{Type: model.TypeRunStarted, RunID: runID, ParentRunID: parent}
+}
+
+func TestSubRunFencingAndBottomUpCascade(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryStorage()
+	w := newWriter(t, s, "tree")
+	publish := func(e model.Entry) (uint64, error) {
+		res, err := s.Append(ctx, w.id, e)
+		return res.Seq, err
+	}
+	must := func(entries ...model.Entry) {
+		t.Helper()
+		for _, e := range entries {
+			if _, err := publish(e); err != nil {
+				t.Fatalf("append %s %s: %v", e.Type, e.RunID, err)
+			}
+		}
+	}
+
+	if _, err := publish(subRun("a", "root")); !errors.Is(err, ErrNoActiveRun) {
+		t.Fatalf("a sub-run needs an active parent, got %v", err)
+	}
+	must(subRun("root", ""), subRun("a", "root"), subRun("b", "a"), subRun("c", "root"))
+	refusals := []struct {
+		e   model.Entry
+		err error
+	}{
+		{subRun("x", "gone"), ErrRunMismatch},
+		{subRun("b", "c"), ErrActiveRunExists},
+		{subRun("root", "a"), ErrActiveRunExists},
+		{model.Entry{Type: "delta"}, ErrRunMismatch},
+		{model.Entry{Type: "delta", RunID: "x"}, ErrRunMismatch},
+	}
+	for _, rf := range refusals {
+		if _, err := publish(rf.e); !errors.Is(err, rf.err) {
+			t.Fatalf("%s run_id=%q parent=%q: want %v, got %v", rf.e.Type, rf.e.RunID, rf.e.ParentRunID, rf.err, err)
+		}
+	}
+	must(model.Entry{Type: "delta", RunID: "b"})
+	wantSubs := []model.SubRun{{RunID: "a", ParentRunID: "root", StartSeq: 2}, {RunID: "b", ParentRunID: "a", StartSeq: 3}, {RunID: "c", ParentRunID: "root", StartSeq: 4}}
+	if info := metaOf(t, s, w.id); info.ActiveRunID != "root" || info.ActiveRunStartSeq != 1 || info.LatestSeq != 5 || !slices.Equal(info.SubRuns, wantSubs) {
+		t.Fatalf("the tree must be listed in start order without touching the root fields: %+v", info)
+	}
+
+	if seq, err := publish(model.Entry{Type: model.TypeRunFinished, RunID: "a"}); err != nil || seq != 7 {
+		t.Fatalf("ending a sub-run must return its own terminal seq: %d err=%v", seq, err)
+	}
+	if _, err := publish(model.Entry{Type: "delta", RunID: "b"}); !errors.Is(err, ErrRunMismatch) {
+		t.Fatalf("a cascaded sub-run must be fenced, got %v", err)
+	}
+	must(subRun("d", "c"))
+	if info := metaOf(t, s, w.id); info.State != model.StateRunning || len(info.SubRuns) != 2 || info.SubRuns[1].RunID != "d" {
+		t.Fatalf("a sub-run's end must leave the root and its siblings running: %+v", info)
+	}
+	if seq, err := publish(model.Entry{Type: model.TypeRunFinished, RunID: "root"}); err != nil || seq != 11 {
+		t.Fatalf("the root's terminal must be the last event of the tree: %d err=%v", seq, err)
+	}
+	want := []string{
+		`6 run_interrupted /b {"reason":"parent_ended"}`,
+		`7 run_finished /a`,
+		`8 run_started c/d`,
+		`9 run_interrupted /d {"reason":"parent_ended"}`,
+		`10 run_interrupted /c {"reason":"parent_ended"}`,
+		`11 run_finished /root`,
+	}
+	if got := renderEvents(t, s, w.id, false, 5); !slices.Equal(got, want) {
+		t.Fatalf("descendants must end bottom-up before their ancestor:\ngot  %q\nwant %q", got, want)
+	}
+	if info := metaOf(t, s, w.id); info.State != model.StateCompleted || info.ActiveRunID != "" || info.SubRuns != nil {
+		t.Fatalf("the root's end must end the whole tree: %+v", info)
+	}
+
+	must(subRun("r2", ""), subRun("e", "r2"), model.Entry{Type: model.TypeRunStarted, RunID: "r3", RunPolicy: model.RunPolicyInterrupt})
+	want = []string{
+		`14 run_interrupted /e {"reason":"parent_ended"}`,
+		`15 run_interrupted /r2 {"reason":"preempted"}`,
+		`16 run_started /r3`,
+	}
+	if got := renderEvents(t, s, w.id, false, 13); !slices.Equal(got, want) {
+		t.Fatalf("a preemption must end the old tree in the same commit:\ngot  %q\nwant %q", got, want)
+	}
+}
+
+func TestSubRunsSealIndependently(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	clock := newTestClock(t0)
+	s := NewMemoryStorage(WithClock(clock.Now))
+	w := newWriter(t, s, "subseal")
+	at := func(d time.Duration, e model.Entry) {
+		t.Helper()
+		clock.Set(t0.Add(d))
+		if _, err := s.Append(ctx, w.id, e); err != nil {
+			t.Fatalf("append %s %s: %v", e.Type, e.RunID, err)
+		}
+	}
+	seal := func(d time.Duration) []string {
+		t.Helper()
+		before := metaOf(t, s, w.id).LatestSeq
+		clock.Set(t0.Add(d))
+		if err := s.SealExpiredRuns(ctx, 2*time.Minute); err != nil {
+			t.Fatalf("SealExpiredRuns: %v", err)
+		}
+		return renderEvents(t, s, w.id, false, before)
+	}
+
+	at(0, subRun("root", ""))
+	at(0, subRun("a", "root"))
+	at(0, subRun("b", "a"))
+	if _, err := s.RenewLease(ctx, w.id, "a", time.Minute); err != nil {
+		t.Fatalf("RenewLease(a): %v", err)
+	}
+	if info := metaOf(t, s, w.id); info.Lease != nil || info.SubRuns[0].Lease == nil || info.SubRuns[1].Lease != nil {
+		t.Fatalf("a lease must belong to its own run: %+v", info)
+	}
+	at(30*time.Second, model.Entry{Type: "delta", RunID: "b"})
+	if got := seal(59 * time.Second); len(got) != 0 {
+		t.Fatalf("nothing has expired yet: %q", got)
+	}
+	want := []string{`5 run_interrupted /b {"reason":"parent_ended"}`, `6 run_failed /a {"reason":"worker_lost"}`}
+	if got := seal(time.Minute); !slices.Equal(got, want) {
+		t.Fatalf("a lost sub-run worker must seal only its subtree:\ngot  %q\nwant %q", got, want)
+	}
+	if _, err := s.RenewLease(ctx, w.id, "b", time.Minute); !errors.Is(err, ErrRunMismatch) {
+		t.Fatalf("a sealed sub-run's worker must be fenced, got %v", err)
+	}
+	at(100*time.Second, subRun("c", "root"))
+	if got := seal(119 * time.Second); len(got) != 0 {
+		t.Fatalf("the root has not been idle for 2m yet: %q", got)
+	}
+	want = []string{`8 run_interrupted /c {"reason":"parent_ended"}`, `9 run_failed /root {"reason":"idle_timeout"}`}
+	if got := seal(2 * time.Minute); !slices.Equal(got, want) {
+		t.Fatalf("sub-run events must not keep the root alive:\ngot  %q\nwant %q", got, want)
+	}
+}
+
+func TestSubRunCommandRoutingAndCancelCascade(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryStorage()
+	w := newWriter(t, s, "subcmd")
+	for _, e := range []model.Entry{
+		subRun("root", ""), subRun("a", "root"), subRun("b", "a"), subRun("c", "root"),
+		{Type: model.TypeApprovalRequested, RunID: "root", InterruptID: "call_r"},
+		{Type: model.TypeApprovalRequested, RunID: "b", InterruptID: "call_b"},
+		{Type: model.TypeApprovalRequested, RunID: "b", InterruptID: "call_b"},
+	} {
+		if _, err := s.Append(ctx, w.id, e); err != nil {
+			t.Fatalf("append %s %s: %v", e.Type, e.RunID, err)
+		}
+	}
+	if _, err := s.Append(ctx, w.id, model.Entry{Type: model.TypeApprovalRequested, RunID: "a", InterruptID: "call_b"}); !errors.Is(err, ErrRunMismatch) {
+		t.Fatalf("an interrupt_id pending on another run must be refused, got %v", err)
+	}
+	if info := metaOf(t, s, w.id); info.State != model.StateWaitingApproval || !slices.Equal(info.PendingInterruptIDs, []string{"call_r", "call_b"}) {
+		t.Fatalf("pending gates of every run must be listed once each: %+v", info)
+	}
+	submit := func(cmdType, runID, interruptID, key string) (model.PublishResult, error) {
+		return s.AppendCommand(ctx, w.id, model.Entry{Type: cmdType, RunID: runID, InterruptID: interruptID, IdempotencyKey: key})
+	}
+	refusals := []struct {
+		runID, interruptID string
+		err                error
+	}{
+		{"a", "call_b", ErrApprovalNotPending},
+		{"gone", "call_b", ErrRunMismatch},
+		{"", "call_x", ErrApprovalNotPending},
+	}
+	for _, rf := range refusals {
+		if _, err := submit(model.TypeApprovalResolved, rf.runID, rf.interruptID, ""); !errors.Is(err, rf.err) {
+			t.Fatalf("approval_resolved run_id=%q interrupt_id=%q: want %v, got %v", rf.runID, rf.interruptID, rf.err, err)
+		}
+	}
+	steps := []struct{ cmdType, runID, interruptID, key string }{
+		{model.TypeApprovalResolved, "", "call_b", ""},
+		{model.TypeSteer, "", "", ""},
+		{model.TypeCancel, "a", "", "stop-a"},
+		{model.TypeCancel, "a", "", "stop-a"},
+		{model.TypeCancel, "", "", ""},
+	}
+	var seqs []uint64
+	for _, st := range steps {
+		res, err := submit(st.cmdType, st.runID, st.interruptID, st.key)
+		if err != nil {
+			t.Fatalf("%s run_id=%q: %v", st.cmdType, st.runID, err)
+		}
+		seqs = append(seqs, res.Seq)
+	}
+	want := []string{
+		"1 approval_resolved /b call_b", "2 steer /root",
+		"3 cancel /a", "4 cancel /b",
+		"5 cancel /root", "6 cancel /a", "7 cancel /b", "8 cancel /c",
+	}
+	if got := renderEvents(t, s, w.id, true, 0); !slices.Equal(seqs, []uint64{1, 2, 3, 3, 5}) || !slices.Equal(got, want) {
+		t.Fatalf("commands must route by interrupt_id, default to the root and cascade cancel:\nseqs %v\ngot  %q\nwant %q", seqs, got, want)
+	}
+	if info := metaOf(t, s, w.id); !slices.Equal(info.PendingInterruptIDs, []string{"call_r"}) || len(info.SubRuns) != 3 {
+		t.Fatalf("a resolution must release only its gate and cancel must end no run: %+v", info)
+	}
+}
+
 func TestInterruptPreemptsTheActiveRunInOneCommit(t *testing.T) {
 	ctx := context.Background()
 	s := NewMemoryStorage(WithRetention(Retention{MaxActiveRunBytes: 1000}))

@@ -563,6 +563,17 @@ func TestApprovalAndHeartbeatEndpoints(t *testing.T) {
 	if resolved.Meta.State != model.StateRunning || len(resolved.Meta.PendingInterruptIDs) != 0 {
 		t.Fatalf("the resolved gate must return the run to running: %+v", resolved.Meta)
 	}
+
+	var sub model.PublishResult
+	doPostJSON(t, base+"/events", model.PublishRequest{Type: model.TypeRunStarted, RunID: "sub_1", ParentRunID: "run_a"}, http.StatusOK, &sub)
+	if _, e := sc.nextEvent(t, 2*time.Second); e.Seq != sub.Seq || e.ParentRunID != "run_a" {
+		t.Fatalf("the sub-run's run_started frame must carry parent_run_id: %+v", e)
+	}
+	var tree model.SessionSnapshot
+	doGetJSON(t, base, http.StatusOK, &tree)
+	if subs := tree.Meta.SubRuns; len(subs) != 1 || subs[0] != (model.SubRun{RunID: "sub_1", ParentRunID: "run_a", StartSeq: sub.Seq}) {
+		t.Fatalf("session meta must list the sub-run: %+v", tree.Meta)
+	}
 }
 
 func waitQueued(t *testing.T, url, runID string) {

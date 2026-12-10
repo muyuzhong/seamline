@@ -68,11 +68,17 @@ func TestPublishValidation(t *testing.T) {
 		{"empty type", "s", ev("", `{}`), ErrInvalidInput},
 		{"invalid JSON", "s", ev("x", `{broken`), ErrInvalidInput},
 		{"too large", "s", ev("x", `"`+strings.Repeat("x", 63)+`"`), ErrEventTooLarge},
+		{"parent_run_id outside run_started", "s", model.PublishRequest{Type: "x", RunID: "r", ParentRunID: "p"}, ErrInvalidInput},
+		{"sub-run without run_id", "s", model.PublishRequest{Type: model.TypeRunStarted, ParentRunID: "p"}, ErrInvalidInput},
+		{"sub-run with run_policy", "s", model.PublishRequest{Type: model.TypeRunStarted, RunID: "r", ParentRunID: "p", RunPolicy: model.RunPolicyReject}, ErrInvalidInput},
 	}
 	for _, tc := range cases {
 		if _, err := b.Publish(ctx, tc.sid, tc.req); !errors.Is(err, tc.want) {
 			t.Fatalf("%s: want %v, got %v", tc.name, tc.want, err)
 		}
+	}
+	if _, err := b.Submit(ctx, "s", model.PublishRequest{Type: model.TypeCancel, ParentRunID: "p"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("a command with parent_run_id: want ErrInvalidInput, got %v", err)
 	}
 	if _, err := subscribe(ctx, b, "", model.Cursor{}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("Subscribe with empty session: want ErrInvalidInput, got %v", err)

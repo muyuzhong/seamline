@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -50,7 +51,7 @@ func runDomainModelPropertyTrial(t *testing.T, seed uint64) {
 	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
 	var runSeq int
 	var prevCmdTop uint64
-	deadRuns := make([]string, 0, 16)
+	var deadRuns, prevActive []string
 	var log []model.Event
 
 	nextRunID := func() string {
@@ -58,7 +59,7 @@ func runDomainModelPropertyTrial(t *testing.T, seed uint64) {
 		return fmt.Sprintf("run_%d", runSeq)
 	}
 
-	for step := 0; step < 180; step++ {
+	for step := 0; step < 240; step++ {
 		clock.Set(clock.Now().Add(10 * time.Millisecond))
 		meta, ok, err := store.Stream(ctx, sid)
 		if err != nil {
@@ -67,17 +68,23 @@ func runDomainModelPropertyTrial(t *testing.T, seed uint64) {
 		if ok {
 			assertMetaInvariants(t, ctx, store, sid, meta, &prevCmdTop)
 		}
+		active := runTargets(meta)
+		for _, id := range prevActive {
+			if id != "" && !slices.Contains(active, id) {
+				deadRuns = append(deadRuns, id)
+			}
+		}
+		prevActive = active
 
-		op := rng.IntN(10)
-		switch op {
+		switch rng.IntN(13) {
 		case 0:
-			runModelStartOrPreempt(t, ctx, b, sid, rng, meta, nextRunID, &deadRuns)
+			runModelStartOrPreempt(t, ctx, b, sid, rng, meta, nextRunID)
 		case 1, 2:
 			runModelPublishDelta(t, ctx, b, sid, rng, meta, step)
 		case 3:
 			runModelApprovalCycle(t, ctx, b, sid, rng, meta, step)
 		case 4:
-			runModelEndRun(t, ctx, b, sid, rng, meta, &deadRuns)
+			runModelEndRun(t, ctx, b, sid, rng, meta)
 		case 5:
 			runModelZombieAndUnfencedProbes(t, ctx, b, sid, meta, deadRuns)
 		case 6:
@@ -89,6 +96,12 @@ func runDomainModelPropertyTrial(t *testing.T, seed uint64) {
 		case 8, 9:
 			if ok {
 				verifyReconnectCursorInvariant(t, ctx, b, sid, rng, meta)
+			}
+		case 10, 11:
+			runModelSpawnSubRun(t, ctx, b, sid, rng, meta, nextRunID)
+		case 12:
+			if err := store.SealExpiredRuns(ctx, 300*time.Millisecond); err != nil {
+				t.Fatalf("SealExpiredRuns: %v", err)
 			}
 		}
 		log = append(log, drainLiveEvents(t, ctx, liveSub)...)
@@ -105,7 +118,33 @@ func runDomainModelPropertyTrial(t *testing.T, seed uint64) {
 	assertEventLogInvariants(t, log)
 }
 
-func runModelStartOrPreempt(t *testing.T, ctx context.Context, b *Broker, sid string, rng *rand.Rand, meta model.SessionMeta, nextRunID func() string, dead *[]string) {
+func runTargets(meta model.SessionMeta) []string {
+	if meta.ActiveRunStartSeq == 0 {
+		return nil
+	}
+	ids := []string{meta.ActiveRunID}
+	for _, sr := range meta.SubRuns {
+		ids = append(ids, sr.RunID)
+	}
+	return ids
+}
+
+func pickRun(rng *rand.Rand, meta model.SessionMeta) string {
+	ids := runTargets(meta)
+	return ids[rng.IntN(len(ids))]
+}
+
+func descendantsOf(meta model.SessionMeta, id string) []string {
+	tree := []string{id}
+	for _, sr := range meta.SubRuns {
+		if slices.Contains(tree, sr.ParentRunID) {
+			tree = append(tree, sr.RunID)
+		}
+	}
+	return tree[1:]
+}
+
+func runModelStartOrPreempt(t *testing.T, ctx context.Context, b *Broker, sid string, rng *rand.Rand, meta model.SessionMeta, nextRunID func() string) {
 	t.Helper()
 	req := ev(model.TypeRunStarted, textPayload("start"))
 	if rng.IntN(4) != 0 {
@@ -115,7 +154,6 @@ func runModelStartOrPreempt(t *testing.T, ctx context.Context, b *Broker, sid st
 		req.RunPolicy = model.RunPolicyInterrupt
 	}
 	req.IdempotencyKey = fmt.Sprintf("start:%s:%d", req.RunID, rng.IntN(1000))
-	prevActive := meta.ActiveRunID
 	res, err := b.Publish(ctx, sid, req)
 	if err != nil {
 		if !errors.Is(err, ErrActiveRunExists) && !errors.Is(err, ErrRunNotInterruptible) {
@@ -123,11 +161,31 @@ func runModelStartOrPreempt(t *testing.T, ctx context.Context, b *Broker, sid st
 		}
 		return
 	}
-	if req.RunPolicy == model.RunPolicyInterrupt && prevActive != "" {
-		*dead = append(*dead, prevActive)
-	}
 	if retry, rerr := b.Publish(ctx, sid, req); rerr != nil || !retry.Deduplicated || retry.Seq != res.Seq {
 		t.Fatalf("retried run_started must deduplicate: first=%+v retry=%+v err=%v", res, retry, rerr)
+	}
+}
+
+func runModelSpawnSubRun(t *testing.T, ctx context.Context, b *Broker, sid string, rng *rand.Rand, meta model.SessionMeta, nextRunID func() string) {
+	t.Helper()
+	req := ev(model.TypeRunStarted, textPayload("spawn"))
+	req.RunID = nextRunID()
+	if meta.ActiveRunStartSeq == 0 || meta.ActiveRunID == "" {
+		want := ErrRunMismatch
+		if meta.ActiveRunStartSeq == 0 {
+			want = ErrNoActiveRun
+		}
+		req.ParentRunID = "ghost"
+		if _, err := b.Publish(ctx, sid, req); !errors.Is(err, want) {
+			t.Fatalf("T1 violated: sub-run without a fenced active parent returned %v, want %v", err, want)
+		}
+		return
+	}
+	req.ParentRunID = pickRun(rng, meta)
+	req.IdempotencyKey = "spawn:" + req.RunID
+	first := mustPublish(t, b, sid, req)
+	if retry := mustPublish(t, b, sid, req); !retry.Deduplicated || retry.Seq != first.Seq {
+		t.Fatalf("retried sub-run start must deduplicate: first=%+v retry=%+v", first, retry)
 	}
 }
 
@@ -149,8 +207,8 @@ func runModelPublishDelta(t *testing.T, ctx context.Context, b *Broker, sid stri
 		return
 	}
 	req := ev("assistant_delta", textPayload(fmt.Sprintf("chunk-%d", step)))
-	req.RunID = meta.ActiveRunID
-	req.IdempotencyKey = fmt.Sprintf("delta:%s:%d", meta.ActiveRunID, step)
+	req.RunID = pickRun(rng, meta)
+	req.IdempotencyKey = fmt.Sprintf("delta:%s:%d", req.RunID, step)
 	first := mustPublish(t, b, sid, req)
 	if dup := mustPublish(t, b, sid, req); !dup.Deduplicated || dup.Seq != first.Seq {
 		t.Fatalf("I1/E-03 violated: duplicate delta allocated new seq: first=%+v dup=%+v", first, dup)
@@ -162,12 +220,20 @@ func runModelApprovalCycle(t *testing.T, ctx context.Context, b *Broker, sid str
 	if meta.ActiveRunStartSeq == 0 {
 		return
 	}
+	target := pickRun(rng, meta)
 	gateID := fmt.Sprintf("gate_%d_%d", step, rng.IntN(3))
 	req := ev(model.TypeApprovalRequested, textPayload(gateID))
-	req.RunID, req.InterruptID = meta.ActiveRunID, gateID
+	req.RunID, req.InterruptID = target, gateID
 	mustPublish(t, b, sid, req)
+	if other := pickRun(rng, meta); other != target {
+		req.RunID = other
+		if _, err := b.Publish(ctx, sid, req); !errors.Is(err, ErrRunMismatch) {
+			t.Fatalf("T2 violated: gate %q pending on %q was requested again by %q: %v", gateID, target, other, err)
+		}
+	}
 
-	const contenders = 5
+	const contenders = 6
+	explicit := rng.IntN(3)
 	var winners atomic.Int32
 	var winKey atomic.Value
 	var winSeq atomic.Uint64
@@ -177,12 +243,9 @@ func runModelApprovalCycle(t *testing.T, ctx context.Context, b *Broker, sid str
 		go func(idx int) {
 			defer wg.Done()
 			key := fmt.Sprintf("resolve:%s:%d:%d", gateID, step, idx)
-			cmd := model.PublishRequest{
-				Type:           model.TypeApprovalResolved,
-				RunID:          meta.ActiveRunID,
-				InterruptID:    gateID,
-				Payload:        json.RawMessage(`{"decision":"approve"}`),
-				IdempotencyKey: key,
+			cmd := model.PublishRequest{Type: model.TypeApprovalResolved, InterruptID: gateID, Payload: json.RawMessage(`{"decision":"approve"}`), IdempotencyKey: key}
+			if explicit == 1 || (explicit == 2 && idx%2 == 0) {
+				cmd.RunID = target
 			}
 			res, err := b.Submit(ctx, sid, cmd)
 			switch {
@@ -199,31 +262,25 @@ func runModelApprovalCycle(t *testing.T, ctx context.Context, b *Broker, sid str
 	if got := winners.Load(); got != 1 {
 		t.Fatalf("I5 violated: concurrent approval_resolved winners = %d, want 1", got)
 	}
+	cmds, err := readLog(ctx, b.store, sid, true, winSeq.Load()-1)
+	if err != nil || len(cmds) == 0 || cmds[0].RunID != target {
+		t.Fatalf("T2 violated: the winning approval_resolved must be routed to %q: %+v err=%v", target, cmds, err)
+	}
 	key, _ := winKey.Load().(string)
-	retry, err := b.Submit(ctx, sid, model.PublishRequest{
-		Type:           model.TypeApprovalResolved,
-		RunID:          meta.ActiveRunID,
-		InterruptID:    gateID,
-		Payload:        json.RawMessage(`{"decision":"approve"}`),
-		IdempotencyKey: key,
-	})
+	retry, err := b.Submit(ctx, sid, model.PublishRequest{Type: model.TypeApprovalResolved, InterruptID: gateID, IdempotencyKey: key})
 	if err != nil || !retry.Deduplicated || retry.Seq != winSeq.Load() {
 		t.Fatalf("winning approval retry must deduplicate: retry=%+v wantSeq=%d err=%v", retry, winSeq.Load(), err)
 	}
 }
 
-func runModelEndRun(t *testing.T, ctx context.Context, b *Broker, sid string, rng *rand.Rand, meta model.SessionMeta, dead *[]string) {
+func runModelEndRun(t *testing.T, ctx context.Context, b *Broker, sid string, rng *rand.Rand, meta model.SessionMeta) {
 	t.Helper()
 	if meta.ActiveRunStartSeq == 0 {
 		return
 	}
-	term := []string{model.TypeRunFinished, model.TypeRunFailed, model.TypeRunInterrupted}[rng.IntN(3)]
-	req := ev(term, "")
-	req.RunID = meta.ActiveRunID
+	req := ev([]string{model.TypeRunFinished, model.TypeRunFailed, model.TypeRunInterrupted}[rng.IntN(3)], "")
+	req.RunID = pickRun(rng, meta)
 	mustPublish(t, b, sid, req)
-	if meta.ActiveRunID != "" {
-		*dead = append(*dead, meta.ActiveRunID)
-	}
 }
 
 func runModelZombieAndUnfencedProbes(t *testing.T, ctx context.Context, b *Broker, sid string, meta model.SessionMeta, dead []string) {
@@ -258,15 +315,49 @@ func runModelCommandAndHeartbeat(t *testing.T, ctx context.Context, b *Broker, s
 		}
 		return
 	}
-	cmdType := model.TypeSteer
+	target, cmdType := pickRun(rng, meta), model.TypeSteer
 	if rng.IntN(3) == 0 {
 		cmdType = model.TypeCancel
 	}
-	mustSubmit(t, b, sid, command(cmdType, meta.ActiveRunID, fmt.Sprintf("cmd:%d", step)))
-	if meta.ActiveRunID != "" {
-		if _, err := b.Heartbeat(ctx, sid, model.HeartbeatRequest{RunID: meta.ActiveRunID, LeaseTTLMs: 500}); err != nil {
-			t.Fatalf("Heartbeat(%s): %v", meta.ActiveRunID, err)
+	sendID := target
+	if target == meta.ActiveRunID && rng.IntN(2) == 0 {
+		sendID = ""
+	}
+	res := mustSubmit(t, b, sid, command(cmdType, sendID, fmt.Sprintf("cmd:%d", step)))
+	want := []string{target}
+	if cmdType == model.TypeCancel {
+		want = append(want, descendantsOf(meta, target)...)
+	}
+	cmds, err := readLog(ctx, b.store, sid, true, res.Seq-1)
+	got := make([]string, len(cmds))
+	for i, c := range cmds {
+		got[i] = c.RunID
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("T3 violated: %s sent to %q wrote commands for %q, want %q (err=%v)", cmdType, sendID, got, want, err)
+	}
+	if target != "" {
+		if _, err := b.Heartbeat(ctx, sid, model.HeartbeatRequest{RunID: target, LeaseTTLMs: 500}); err != nil {
+			t.Fatalf("Heartbeat(%s): %v", target, err)
 		}
+	}
+}
+
+func assertRunTreeInvariants(t *testing.T, meta model.SessionMeta) {
+	t.Helper()
+	starts := map[string]uint64{meta.ActiveRunID: meta.ActiveRunStartSeq}
+	for _, sr := range meta.SubRuns {
+		parentStart, ok := starts[sr.ParentRunID]
+		if !ok || sr.ParentRunID == "" || parentStart >= sr.StartSeq {
+			t.Fatalf("T1 violated: sub-run %+v has no earlier active parent: %+v", sr, meta)
+		}
+		if _, dup := starts[sr.RunID]; dup || sr.RunID == "" {
+			t.Fatalf("T1 violated: sub-run id %q is empty or not unique: %+v", sr.RunID, meta)
+		}
+		starts[sr.RunID] = sr.StartSeq
+	}
+	if pending := slices.Sorted(slices.Values(meta.PendingInterruptIDs)); len(slices.Compact(pending)) != len(meta.PendingInterruptIDs) {
+		t.Fatalf("T2 violated: an interrupt_id is pending twice: %v", meta.PendingInterruptIDs)
 	}
 }
 
@@ -285,9 +376,10 @@ func assertMetaInvariants(t *testing.T, ctx context.Context, store hotwindow.Sto
 		if err != nil || len(events) == 0 || events[0].Seq != meta.ActiveRunStartSeq || events[len(events)-1].Seq != meta.LatestSeq {
 			t.Fatalf("I2 violated: active run slice incomplete: meta=%+v len=%d err=%v", meta, len(events), err)
 		}
+		assertRunTreeInvariants(t, meta)
 		return
 	}
-	if meta.ActiveRunStartSeq != 0 || meta.ActiveRunID != "" || len(meta.PendingInterruptIDs) != 0 || meta.Lease != nil {
+	if meta.ActiveRunStartSeq != 0 || meta.ActiveRunID != "" || len(meta.PendingInterruptIDs) != 0 || meta.Lease != nil || meta.SubRuns != nil {
 		t.Fatalf("inactive session retained active run residue: %+v", meta)
 	}
 	if meta.CommandEarliestSeq != meta.CommandLatestSeq+1 {
@@ -363,6 +455,7 @@ func drainLiveEvents(t *testing.T, ctx context.Context, sub *testSub) []model.Ev
 func assertEventLogInvariants(t *testing.T, log []model.Event) {
 	t.Helper()
 	sealedRuns := make(map[string]uint64)
+	parentOf := make(map[string]string)
 	for i, ev := range log {
 		wantSeq := uint64(i + 1)
 		if ev.Seq != wantSeq {
@@ -371,7 +464,15 @@ func assertEventLogInvariants(t *testing.T, log []model.Event) {
 		if endSeq, sealed := sealedRuns[ev.RunID]; sealed && ev.RunID != "" {
 			t.Fatalf("I3 violated: run %q emitted event %+v at seq %d after sealing at seq %d", ev.RunID, ev, ev.Seq, endSeq)
 		}
+		if ev.Type == model.TypeRunStarted && ev.ParentRunID != "" {
+			parentOf[ev.RunID] = ev.ParentRunID
+		}
 		if _, isTerm := model.TerminalState(ev.Type); isTerm && ev.RunID != "" {
+			for child, parent := range parentOf {
+				if _, ended := sealedRuns[child]; parent == ev.RunID && !ended {
+					t.Fatalf("T4 violated: run %q ended at seq %d before its sub-run %q", ev.RunID, ev.Seq, child)
+				}
+			}
 			sealedRuns[ev.RunID] = ev.Seq
 		}
 		if ev.Type == model.TypeRunInterrupted && string(ev.Payload) == `{"reason":"preempted"}` {

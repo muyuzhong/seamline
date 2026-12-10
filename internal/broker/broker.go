@@ -227,6 +227,18 @@ func validRunPolicy(req model.PublishRequest) bool {
 			(req.RunID != "" && (req.RunPolicy == model.RunPolicyInterrupt || req.RunPolicy == model.RunPolicyEnqueue))))
 }
 
+func validRequest(req model.PublishRequest, isCmd bool) bool {
+	switch {
+	case req.Type == "", isCmd && (req.RunPolicy != "" || req.ParentRunID != ""):
+		return false
+	case (req.Type == model.TypeApprovalRequested || req.Type == model.TypeApprovalResolved) && req.InterruptID == "":
+		return false
+	case req.ParentRunID != "" && (req.Type != model.TypeRunStarted || req.RunID == "" || req.RunPolicy != ""):
+		return false
+	}
+	return validRunPolicy(req)
+}
+
 func hasJSON(raw json.RawMessage) bool {
 	return len(raw) > 0 && (raw[0] > ' ' || len(bytes.TrimSpace(raw)) > 0)
 }
@@ -250,9 +262,7 @@ func (b *Broker) publish(ctx context.Context, id string, req model.PublishReques
 	} else if !json.Valid(req.Payload) {
 		return model.PublishResult{}, ErrInvalidInput
 	}
-	if req.Type == "" || (isCmd && req.RunPolicy != "") ||
-		((req.Type == model.TypeApprovalRequested || req.Type == model.TypeApprovalResolved) && req.InterruptID == "") ||
-		!validRunPolicy(req) {
+	if !validRequest(req, isCmd) {
 		return model.PublishResult{}, ErrInvalidInput
 	}
 	if len(req.Payload) > b.cfg.MaxEventBytes {
@@ -262,7 +272,7 @@ func (b *Broker) publish(ctx context.Context, id string, req model.PublishReques
 		return model.PublishResult{}, err
 	}
 	e := model.Entry{
-		Type: req.Type, RunID: req.RunID, InterruptID: req.InterruptID, RunPolicy: req.RunPolicy,
+		Type: req.Type, RunID: req.RunID, ParentRunID: req.ParentRunID, InterruptID: req.InterruptID, RunPolicy: req.RunPolicy,
 		Payload: req.Payload, IdempotencyKey: req.IdempotencyKey, IdempotencyTTL: b.cfg.IdempotencyWindow,
 	}
 	switch {

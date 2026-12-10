@@ -20,7 +20,7 @@
 - **全链路统一游标（`<epoch>:<seq>`）：** 所有事件载荷均为透明的 `json.RawMessage`（文本增量、并行工具调用的半截 JSON 参数碎片、思考过程、状态事件等）。每帧业务 SSE 都携带 `id: <epoch>:<seq>`，客户端通过 `Last-Event-ID` 或 `?after_seq=` 重连即可从下一条精确续传，零重传、零遗漏。
 - **活跃轮防截断锁定：** 从 `run_started` 到终态事件（`run_finished` / `run_failed` / `run_interrupted`）之间的全部事件免疫 `HistoryTTL` 与 `MaxHistoryBytes` 淘汰，中途刷新总能完整补发尚未落入主库的当前轮。
 - **显式断层协议（`cursor_reset`）：** 当游标来自旧纪元、已滑出热窗口或超前于服务端时，首帧显式下发 `event: cursor_reset`，并在同一条连接上紧接着补发保留窗口与实时流，绝不静默丢帧。
-- **有状态会话控制面：** 同一会话同时只允许一轮运行，通过 `run_policy` 支持 `reject`（默认拒绝）、`interrupt`（单次原子提交顶替当前轮）与 `enqueue`（FIFO 排队并在当前轮结束后无缝接棒）；配合可选 `run_id` 栅栏拦截过期 Worker，并提供可续传的反向命令流（`cancel` / `steer` 或自定义命令）。
+- **有状态会话控制面：** 同一会话同时只允许一个根轮运行，通过 `run_policy` 支持 `reject`（默认拒绝）、`interrupt`（单次原子提交顶替当前轮）与 `enqueue`（FIFO 排队并在当前轮结束后无缝接棒）；根轮下可挂多层子 Run（`parent_run_id`），让跨 Pod 的并行子 Worker 各自持有租约、终态与命令目标，父轮结束时在同一次提交里自底向上级联收尾；配合可选 `run_id` 栅栏拦截过期 Worker，并提供可续传的反向命令流（`cancel` / `steer` 或自定义命令）。
 - **原子人工审批与 Worker 心跳租约：** 支持按 `interrupt_id` 挂起多个并行审批门禁（`waiting_approval`），多端连点由底层 CAS 保证全局严格放行首次（其余返回 `409 approval_not_pending`）；持心跳租约（`POST /heartbeat`）的 Worker 可无限等待人工审批，一旦崩溃失联则在租约到期后自动封存为 `worker_lost`。
 - **生产级防护开箱即用：** 三层字节配额（`MaxEventBytes`、`MaxActiveRunBytes`、`MaxHistoryBytes`）、`idempotency_key` 重试去重、拉取式扇出（每个订阅者按游标读取共享日志，慢客户端既不阻塞写入也不拖累其他订阅者），以及静默僵尸轮自动封存。
 
@@ -146,6 +146,23 @@ go run ./cmd/simworker --session demo-2 --run-id run_c --run-policy interrupt  #
 </details>
 
 <details>
+<summary><strong>跨 Pod 子 Worker（子 Run）</strong></summary>
+
+```bash
+curl -s -X POST http://localhost:8080/v1/sessions/demo-3/events -H 'Content-Type: application/json' -d '{"type":"run_started","run_id":"root"}'
+curl -s -X POST http://localhost:8080/v1/sessions/demo-3/events -H 'Content-Type: application/json' -d '{"type":"run_started","run_id":"search","parent_run_id":"root"}'
+curl -s -X POST http://localhost:8080/v1/sessions/demo-3/heartbeat -H 'Content-Type: application/json' -d '{"run_id":"search"}'
+curl -s -X POST http://localhost:8080/v1/sessions/demo-3/commands -H 'Content-Type: application/json' -d '{"type":"cancel"}'  # root 与 search 各收到一条 cancel
+```
+
+- 子 Run 的 `run_started` 必须带 `run_id`，并用 `parent_run_id` 指向任一活跃轮（可多层），不接受 `run_policy`。父子事件共用同一条事件流与游标，前端一条连接即可按 `parent_run_id` 建树；`GET /v1/sessions/{id}` 的 `sub_runs` 列出活跃子 Run。
+- 每个子 Run 独立持有心跳租约与空闲计时，子 Worker 崩溃只封存它自己的子树；父轮等待子 Run 期间自己不发事件时，需持心跳租约保活。
+- 任一轮结束（终态、封存或被抢占）时，它的活跃后代在同一次提交里自底向上先各写一条 `run_interrupted {"reason":"parent_ended"}`，最后才是它自己的终态。
+- 命令按 `run_id` 投递（空 `run_id` 指向根轮）；`cancel` 会同时为目标轮的每个活跃后代各写一条；未带 `run_id` 的 `approval_resolved` 按 `interrupt_id` 路由到持有该门禁的轮。同一 `interrupt_id` 同一时刻只能挂在一个轮上，其他轮再请求返回 `409 run_mismatch`。
+
+</details>
+
+<details>
 <summary><strong>使用 <code>curl</code> 直接调用 HTTP API</strong></summary>
 
 ```bash
@@ -208,10 +225,10 @@ data: {"error":"insufficient_state"}
 | `POST /v1/sessions` | 可选 `{"session_id":"..."}` | `201` `SessionMeta`（省略时自动生成 ID）。 |
 | `GET /v1/sessions` | — | `200` 会话快照列表 `[{meta, subscriber_count}]`。 |
 | `GET /v1/sessions/{id}` | — | `200` 单个会话快照，不存在返回 `404 not_found`。 |
-| `POST /v1/sessions/{id}/events` | `{"type","run_id?","interrupt_id?","run_policy?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}`。`run_policy` 仅用于 `run_started`：`reject`（默认）、`interrupt` 或 `enqueue`（后两者必填 `run_id`）；活跃轮带 `run_id` 时后续事件须携带匹配 `run_id`，终态事件与 `approval_requested`（必填 `interrupt_id`）要求存在活跃轮。 |
+| `POST /v1/sessions/{id}/events` | `{"type","run_id?","parent_run_id?","interrupt_id?","run_policy?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}`。`run_policy` 仅用于 `run_started`：`reject`（默认）、`interrupt` 或 `enqueue`（后两者必填 `run_id`）；`parent_run_id` 仅用于 `run_started`（必填 `run_id`、不可带 `run_policy`），在该活跃轮下开子 Run；存在活跃轮时事件须携带其中某一轮的 `run_id`（仅无 `run_id` 的匿名根轮可省略），终态事件与 `approval_requested`（必填 `interrupt_id`）要求存在活跃轮。 |
 | `GET /v1/sessions/{id}/stream` | `Last-Event-ID` 或 `?after_seq=<epoch>:<seq>` | `200` `text/event-stream` 可续传事件流。 |
-| `POST /v1/sessions/{id}/commands` | `{"type","run_id?","interrupt_id?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}`（命令序号）。要求存在活跃轮；`cancel` 与 `approval_resolved` 豁免 `MaxActiveRunBytes` 配额。 |
-| `GET /v1/sessions/{id}/commands/stream` | `Last-Event-ID` 或 `?after_seq=<epoch>:<seq>` | `200` `text/event-stream` 当前活跃轮命令流（轮结束清空命令，保留序号计数器）。 |
+| `POST /v1/sessions/{id}/commands` | `{"type","run_id?","interrupt_id?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}`（命令序号）。要求存在活跃轮；空 `run_id` 指向根轮，未带 `run_id` 的 `approval_resolved` 按 `interrupt_id` 路由到持有该门禁的轮；`cancel` 会同时为目标轮的每个活跃后代各写一条；`cancel` 与 `approval_resolved` 豁免 `MaxActiveRunBytes` 配额。 |
+| `GET /v1/sessions/{id}/commands/stream` | `Last-Event-ID` 或 `?after_seq=<epoch>:<seq>` | `200` `text/event-stream` 当前活跃轮命令流（根轮结束时清空命令，保留序号计数器）。 |
 | `POST /v1/sessions/{id}/heartbeat` | `{"run_id","lease_ttl_ms?"}` | `200` `{"ttl_ms","expires_at"}`。不占 `seq`、不发 SSE；TTL 默认 `--lease-ttl`，上限 `--run-idle-timeout`。 |
 
 ### 错误码约定
@@ -220,7 +237,7 @@ data: {"error":"insufficient_state"}
 
 | HTTP 状态码 | 错误 `code` | 原因 |
 | :---: | :--- | :--- |
-| `400` | `invalid_request` | 缺少必填字段（`type`/`run_id`/`interrupt_id`）、非法 JSON 或尾部脏数据、无效或误用 `run_policy`、负 `lease_ttl_ms`、非法游标。 |
+| `400` | `invalid_request` | 缺少必填字段（`type`/`run_id`/`interrupt_id`）、非法 JSON 或尾部脏数据、无效或误用 `run_policy` / `parent_run_id`、负 `lease_ttl_ms`、非法游标。 |
 | `404` | `not_found` | 会话不存在（`GET /v1/sessions/{id}`）。 |
 | `409` | `active_run_exists` / `run_not_interruptible` / `no_active_run` / `run_mismatch` / `approval_not_pending` | Run 互斥、栅栏不匹配、抢占无 `run_id` 的旧轮，或审批门禁已被他人放行。 |
 | `413` | `event_too_large` / `active_run_quota_exceeded` | 单事件超过 `--max-event-bytes` 或活跃轮累计超过 `--max-active-run-bytes`。 |
@@ -237,7 +254,7 @@ data: {"error":"insufficient_state"}
 | `--lease-ttl` | `30s` | 心跳租约默认 TTL（不超过 `--run-idle-timeout`） |
 | `--history-ttl` | `15m` | 已完结历史事件过期时间（最近一轮从结束时刻起算） |
 | `--max-history-bytes` | `8388608`（8 MiB） | 单会话已完结历史区字节上限 |
-| `--max-active-run-bytes` | `16777216`（16 MiB） | 单会话锁定活跃轮字节上限（含事件与命令） |
+| `--max-active-run-bytes` | `16777216`（16 MiB） | 单会话锁定活跃轮（含全部子 Run）字节上限（含事件与命令） |
 | `--meta-ttl` | `24h` | 空闲会话元数据整体回收并轮换 `epoch` 的时间 |
 
 ---
@@ -248,7 +265,7 @@ data: {"error":"insufficient_state"}
 cmd/seamline/         HTTP/SSE 服务入口与优雅关闭
 cmd/simworker/        参考 Agent Worker CLI（幂等重试、心跳租约、命令流、审批门禁、并发策略）
 internal/model/       领域/传输类型与 <epoch>:<seq> 游标解析
-internal/hotwindow/   Storage 接口与 MemoryStorage：按流加锁的预编码事件环形缓冲、变更通知、FIFO 排队与超时封存
+internal/hotwindow/   Storage 接口与 MemoryStorage：按流加锁的预编码事件环形缓冲、变更通知、Run 树、FIFO 排队与超时封存
 internal/broker/      无状态 broker：请求校验、按游标拉取的订阅流（补发与实时共用一个循环）、后台清扫器
 internal/server/      REST + W3C SSE 传输层、缓冲池、CORS 与错误映射
 invariants_test.go    可执行架构守卫（go 1.23 零依赖、四层包依赖边界、锁顺序与帧安全静态检查）
