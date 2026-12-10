@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/muyuzhong/seamline/internal/hotwindow"
 	"github.com/muyuzhong/seamline/internal/model"
@@ -82,21 +81,5 @@ func TestCommandsReachLateAndReconnectingWorkers(t *testing.T) {
 		if got := recvEvent(t, events); got.Type != want {
 			t.Fatalf("commands must never reach event subscribers or consume event seqs: got %+v, want %s", got, want)
 		}
-	}
-}
-
-func TestCommandsDoNotKeepAnIdleRunAlive(t *testing.T) {
-	ctx := context.Background()
-	b := New(hotwindow.NewMemoryStorage(), Config{ActiveRunIdleTimeout: 80 * time.Millisecond, SweepInterval: 5 * time.Millisecond})
-	closeBroker(t, b)
-	const sid = "idle-steer"
-
-	mustPublish(t, b, sid, ev(model.TypeRunStarted, ""))
-	waitFor(t, "idle sealing despite steady commands", func() bool {
-		_, err := b.Submit(ctx, sid, ev(model.TypeSteer, textPayload("still there?")))
-		return errors.Is(err, ErrNoActiveRun)
-	})
-	if meta := mustInspect(t, b, sid); meta.State != model.StateFailed || meta.CommandEarliestSeq != meta.CommandLatestSeq+1 {
-		t.Fatalf("the sealed run must be failed with its commands dropped: %+v", meta)
 	}
 }

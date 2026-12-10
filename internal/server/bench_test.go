@@ -66,7 +66,7 @@ func BenchmarkHotwindowAppendEvict(b *testing.B) {
 	entry := model.Entry{Type: "assistant_delta", Payload: json.RawMessage(`{"text":"some streaming token chunk payload here"}`)}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, _, err := store.Append(ctx, "evict", entry); err != nil {
+		if _, err := store.Append(ctx, "evict", entry); err != nil {
 			b.Fatal(err)
 		}
 	}

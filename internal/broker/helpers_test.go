@@ -48,17 +48,6 @@ func textPayload(s string) string {
 	return string(raw)
 }
 
-func payloadText(t *testing.T, e model.Event) string {
-	t.Helper()
-	var p struct {
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal(e.Payload, &p); err != nil {
-		t.Fatalf("decode payload %s: %v", e.Payload, err)
-	}
-	return p.Text
-}
-
 type delivery struct {
 	reset *model.CursorReset
 	event model.Event
@@ -224,7 +213,7 @@ type flakyStore struct {
 	releaseAppend chan struct{}
 }
 
-func (f *flakyStore) Append(ctx context.Context, id string, e model.Entry) (model.PublishResult, model.SessionMeta, error) {
+func (f *flakyStore) Append(ctx context.Context, id string, e model.Entry) (model.PublishResult, error) {
 	if f.slowSessionID != "" && id == f.slowSessionID {
 		select {
 		case f.enteredAppend <- struct{}{}:
@@ -233,7 +222,7 @@ func (f *flakyStore) Append(ctx context.Context, id string, e model.Entry) (mode
 		<-f.releaseAppend
 	}
 	if f.failNextAppend.CompareAndSwap(true, false) {
-		return model.PublishResult{}, model.SessionMeta{}, errInjectedStorage
+		return model.PublishResult{}, errInjectedStorage
 	}
 	return f.MemoryStorage.Append(ctx, id, e)
 }

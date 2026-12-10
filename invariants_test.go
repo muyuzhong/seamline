@@ -128,7 +128,6 @@ func TestBrokerLockHierarchyStatic(t *testing.T) {
 	}
 
 	brokerMutexFields := map[string]bool{}
-	foundActor := false
 	for _, decl := range file.Decls {
 		gd, ok := decl.(*ast.GenDecl)
 		if !ok || gd.Tok != token.TYPE {
@@ -143,30 +142,19 @@ func TestBrokerLockHierarchyStatic(t *testing.T) {
 			if !ok {
 				continue
 			}
-			switch ts.Name.Name {
-			case "sessionActor":
-				foundActor = true
-				for _, f := range st.Fields.List {
-					if isTypeName(f.Type, "Broker") {
-						t.Errorf("sessionActor must not hold a Broker reference (prevents actor.mu -> b.mu lock inversion)")
-					}
-				}
-			case "Broker":
+			if ts.Name.Name == "Broker" {
 				for _, f := range st.Fields.List {
 					if containsMutexType(f.Type) {
 						for _, name := range f.Names {
 							brokerMutexFields[name.Name] = true
 							if name.Name != "mu" {
-								t.Errorf("Broker must not add global or striped mutex field %q (use per-session actors/entries so unrelated sessions never serialize)", name.Name)
+								t.Errorf("Broker must not add global or striped mutex field %q (session state belongs to storage so unrelated sessions never serialize)", name.Name)
 							}
 						}
 					}
 				}
 			}
 		}
-	}
-	if !foundActor {
-		t.Fatalf("sessionActor struct not found in internal/broker/broker.go")
 	}
 	if !brokerMutexFields["mu"] {
 		t.Fatalf("Broker.mu field not found in internal/broker/broker.go")
@@ -178,7 +166,7 @@ func TestBrokerLockHierarchyStatic(t *testing.T) {
 			continue
 		}
 		// No Broker-level mutex (b.mu or any global/striped mutex field on Broker) may be held
-		// across storage I/O or blocking acquisition of another mutex (e.g., actor.mu.Lock()).
+		// across storage I/O or blocking acquisition of another mutex.
 		if fn.Recv != nil && isTypeName(fn.Recv.List[0].Type, "Broker") {
 			recv := fn.Recv.List[0].Names[0].Name
 			checkNoBlockingWhileBrokerLocked(t, fset, fn.Name.Name, recv, brokerMutexFields, fn.Body.List)
@@ -319,9 +307,6 @@ func TestServerNeverEmitsCollidingEventError(t *testing.T) {
 }
 
 func TestDefaultConfigInvariants(t *testing.T) {
-	if broker.DefaultIdleSessionTTL < broker.DefaultIdempotencyWindow {
-		t.Fatalf("DefaultIdleSessionTTL (%v) must be >= DefaultIdempotencyWindow (%v)", broker.DefaultIdleSessionTTL, broker.DefaultIdempotencyWindow)
-	}
 	if broker.DefaultLeaseTTL > broker.DefaultActiveRunIdleTimeout {
 		t.Fatalf("DefaultLeaseTTL (%v) must be <= DefaultActiveRunIdleTimeout (%v)", broker.DefaultLeaseTTL, broker.DefaultActiveRunIdleTimeout)
 	}

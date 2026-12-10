@@ -23,9 +23,8 @@ func BenchmarkSweeperSeal10kIdleSessions(b *testing.B) {
 	if _, err := brk.Publish(ctx, "active-1", model.PublishRequest{Type: model.TypeRunStarted}); err != nil {
 		b.Fatal(err)
 	}
-	now := time.Now()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		brk.sealExpiredRuns(now)
+		_ = store.SealExpiredRuns(ctx, DefaultActiveRunIdleTimeout)
 	}
 }

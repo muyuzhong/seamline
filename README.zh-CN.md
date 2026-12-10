@@ -29,7 +29,7 @@
 ## 系统架构
 
 ```text
-  AI Worker / Agent                 Seamline（每会话 Actor + 热窗口）                            浏览器 / 移动端 / SDK
+  AI Worker / Agent                 Seamline（无状态 broker + 热窗口）                           浏览器 / 移动端 / SDK
  ┌────────────────────┐           ┌────────────────────────────────────────────────┐          ┌──────────────────────────────┐
  │ POST /events       │           │ seq 1  user_message           可淘汰历史区     │          │ EventSource / 任意 SSE 客户端│
  │  run_started       ├──────────►│ seq 2  run_started   ◄── active_run_start_seq  ├─────────►│ id: 9f8e7d6c5b4a:57          │
@@ -141,6 +141,8 @@ go run ./cmd/simworker --session demo-2 --run-id run_c --run-policy interrupt  #
 
 被顶替的旧 Worker 在下一次发布或心跳时会收到 `409 run_mismatch` 并安静退出，不会再写入终态事件污染新轮。
 
+排队中的 `enqueue` 调用按顺序列在 `GET /v1/sessions/{id}` 的 `queued_run_ids` 里；调用方断开连接即退出队列。
+
 </details>
 
 <details>
@@ -229,7 +231,6 @@ data: {"error":"insufficient_state"}
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `--addr` | `:8080` | HTTP 监听地址 |
-| `--idle-ttl` | `30m` | 内存空闲会话 Actor 驱逐超时 |
 | `--keepalive` | `15s` | SSE `: keepalive` 保活注释间隔 |
 | `--max-event-bytes` | `262144`（256 KiB） | 单条发布事件的最大载荷字节数 |
 | `--run-idle-timeout` | `2m` | 无租约活跃轮静默超时封存时间（`idle_timeout`） |
@@ -247,8 +248,8 @@ data: {"error":"insufficient_state"}
 cmd/seamline/         HTTP/SSE 服务入口与优雅关闭
 cmd/simworker/        参考 Agent Worker CLI（幂等重试、心跳租约、命令流、审批门禁、并发策略）
 internal/model/       领域/传输类型与 <epoch>:<seq> 游标解析
-internal/hotwindow/   Storage 接口与按流加锁、存放预编码事件并带变更通知的环形缓冲 MemoryStorage
-internal/broker/      每会话 Actor、按游标拉取的订阅流（补发与实时共用一个循环）、FIFO 排队队列、后台清扫器
+internal/hotwindow/   Storage 接口与 MemoryStorage：按流加锁的预编码事件环形缓冲、变更通知、FIFO 排队与超时封存
+internal/broker/      无状态 broker：请求校验、按游标拉取的订阅流（补发与实时共用一个循环）、后台清扫器
 internal/server/      REST + W3C SSE 传输层、缓冲池、CORS 与错误映射
 invariants_test.go    可执行架构守卫（go 1.23 零依赖、四层包依赖边界、锁顺序与帧安全静态检查）
 ```

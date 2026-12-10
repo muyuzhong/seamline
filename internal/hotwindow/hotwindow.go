@@ -24,6 +24,8 @@ var (
 	ErrApprovalNotPending     = errors.New("hotwindow: interrupt_id has no pending approval")
 	ErrRunNotInterruptible    = errors.New("hotwindow: the active run has no run_id and cannot be interrupted")
 	preemptedPayload          = json.RawMessage(`{"reason":"preempted"}`)
+	idleTimeoutPayload        = json.RawMessage(`{"reason":"idle_timeout"}`)
+	workerLostPayload         = json.RawMessage(`{"reason":"worker_lost"}`)
 )
 
 const (
@@ -45,10 +47,11 @@ type (
 	Storage interface {
 		EnsureStream(ctx context.Context, sessionID string) (model.SessionMeta, error)
 		Stream(ctx context.Context, sessionID string) (model.SessionMeta, bool, error)
-		Append(ctx context.Context, sessionID string, e model.Entry) (model.PublishResult, model.SessionMeta, error)
-		AppendCommand(ctx context.Context, sessionID string, e model.Entry) (model.PublishResult, model.SessionMeta, error)
+		Append(ctx context.Context, sessionID string, e model.Entry) (model.PublishResult, error)
+		AppendCommand(ctx context.Context, sessionID string, e model.Entry) (model.PublishResult, error)
 		Read(ctx context.Context, sessionID string, commands bool, afterSeq uint64, limit int, dst []model.RawEvent) (model.Window, []model.RawEvent, <-chan struct{}, error)
-		RenewLease(ctx context.Context, sessionID, runID string, ttl time.Duration) (model.SessionMeta, error)
+		RenewLease(ctx context.Context, sessionID, runID string, ttl time.Duration) (model.Lease, error)
+		SealExpiredRuns(ctx context.Context, idleTimeout time.Duration) error
 		Touch(ctx context.Context, sessionIDs ...string) error
 		Sweep(ctx context.Context) error
 		List(ctx context.Context) ([]model.SessionMeta, error)
@@ -60,6 +63,16 @@ type (
 	idemOrder struct {
 		key       string
 		expiresAt time.Time
+	}
+	ticket struct {
+		entry model.Entry
+		done  chan struct{}
+		res   model.PublishResult
+		err   error
+	}
+	mark struct {
+		ev, cmd uint64
+		active  bool
 	}
 	record struct {
 		seq       uint64
@@ -87,6 +100,7 @@ type (
 		runStart, lastStart, lastEnd    uint64
 		runBytes                        int64
 		pending                         []string
+		queue                           []*ticket
 		lease                           time.Duration
 		leaseUntil, lastEndedAt         time.Time
 		createdAt, updatedAt, touchedAt time.Time
@@ -94,6 +108,7 @@ type (
 	MemoryStorage struct {
 		createMu  sync.Mutex // serializes stream creation and MetaTTL deletion; lock order: createMu -> stream.mu
 		streams   sync.Map   // map[string]*stream
+		active    sync.Map   // map[string]*stream with an active run
 		retention Retention
 		clock     func() time.Time
 		newEpoch  func() string
@@ -234,14 +249,81 @@ func (s *stream) meta(id string) model.SessionMeta {
 	if len(s.pending) > 0 {
 		state = model.StateWaitingApproval
 	}
+	var queued []string
+	for _, t := range s.queue {
+		queued = append(queued, t.entry.RunID)
+	}
 	var lease *model.Lease
 	if !s.leaseUntil.IsZero() {
 		lease = &model.Lease{TTLMs: s.lease.Milliseconds(), ExpiresAt: s.leaseUntil.UTC()}
 	}
 	return model.SessionMeta{
 		SessionID: id, Epoch: s.epoch, State: state, EarliestSeq: s.events.earliest(), LatestSeq: s.events.top,
-		ActiveRunStartSeq: s.runStart, ActiveRunID: s.runID, PendingInterruptIDs: slices.Clone(s.pending), Lease: lease,
+		ActiveRunStartSeq: s.runStart, ActiveRunID: s.runID, PendingInterruptIDs: slices.Clone(s.pending), QueuedRunIDs: queued, Lease: lease,
 		CommandEarliestSeq: s.commands.earliest(), CommandLatestSeq: s.commands.top, CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
+	}
+}
+
+func (s *stream) mark() mark { return mark{s.events.top, s.commands.top, s.runStart != 0} }
+
+func (t *ticket) settle(res model.PublishResult, err error) {
+	t.res, t.err = res, err
+	close(t.done)
+}
+
+func (s *stream) enqueue(e model.Entry) (*ticket, error) {
+	if e.RunID == s.runID {
+		return nil, ErrActiveRunExists
+	}
+	t := &ticket{entry: e, done: make(chan struct{})}
+	i := slices.IndexFunc(s.queue, func(q *ticket) bool { return q.entry.RunID == e.RunID })
+	switch {
+	case i < 0:
+		s.queue = append(s.queue, t)
+	case e.IdempotencyKey == "" || e.IdempotencyKey != s.queue[i].entry.IdempotencyKey:
+		return nil, ErrActiveRunExists
+	default:
+		s.queue[i].settle(model.PublishResult{}, ErrActiveRunExists)
+		s.queue[i] = t
+	}
+	return t, nil
+}
+
+func (s *stream) startQueued(now time.Time) {
+	for s.runStart == 0 && len(s.queue) > 0 {
+		t := s.queue[0]
+		s.queue = slices.Delete(s.queue, 0, 1)
+		t.settle(s.append(t.entry, now))
+	}
+}
+
+func (s *stream) await(ctx context.Context, t *ticket) (model.PublishResult, error) {
+	select {
+	case <-t.done:
+		return t.res, t.err
+	case <-ctx.Done():
+	}
+	s.mu.Lock()
+	i := slices.Index(s.queue, t)
+	if i >= 0 {
+		s.queue = slices.Delete(s.queue, i, i+1)
+	}
+	s.mu.Unlock()
+	if i >= 0 {
+		return model.PublishResult{}, ctx.Err()
+	}
+	<-t.done
+	return t.res, t.err
+}
+
+func (s *stream) expired(now time.Time, idleTimeout time.Duration) (json.RawMessage, bool) {
+	switch {
+	case s.runStart == 0:
+		return nil, false
+	case !s.leaseUntil.IsZero():
+		return workerLostPayload, !now.Before(s.leaseUntil)
+	default:
+		return idleTimeoutPayload, !now.Before(s.updatedAt.Add(idleTimeout))
 	}
 }
 
@@ -501,55 +583,102 @@ func (m *MemoryStorage) Stream(ctx context.Context, id string) (model.SessionMet
 	return s.meta(id), true, nil
 }
 
-func (m *MemoryStorage) Append(ctx context.Context, id string, e model.Entry) (model.PublishResult, model.SessionMeta, error) {
-	return m.write(ctx, id, e, (*stream).append)
+func (m *MemoryStorage) Append(ctx context.Context, id string, e model.Entry) (model.PublishResult, error) {
+	return m.write(ctx, id, e, false)
 }
 
-func (m *MemoryStorage) AppendCommand(ctx context.Context, id string, e model.Entry) (model.PublishResult, model.SessionMeta, error) {
-	return m.write(ctx, id, e, (*stream).appendCommand)
+func (m *MemoryStorage) AppendCommand(ctx context.Context, id string, e model.Entry) (model.PublishResult, error) {
+	return m.write(ctx, id, e, true)
 }
 
-func (m *MemoryStorage) write(ctx context.Context, id string, e model.Entry, fn func(*stream, model.Entry, time.Time) (model.PublishResult, error)) (model.PublishResult, model.SessionMeta, error) {
+func (m *MemoryStorage) write(ctx context.Context, id string, e model.Entry, command bool) (model.PublishResult, error) {
 	payload, err := model.SingleLinePayload(e.Payload)
 	if err != nil {
-		return model.PublishResult{}, model.SessionMeta{}, err
+		return model.PublishResult{}, err
 	}
 	e.Payload = payload
 	s, err := m.lockStream(ctx, id)
 	if err != nil {
-		return model.PublishResult{}, model.SessionMeta{}, err
+		return model.PublishResult{}, err
 	}
-	evTop, cmdTop := s.events.top, s.commands.top
-	res, err := fn(s, e, m.clock())
-	var meta model.SessionMeta
-	if err == nil {
-		meta = s.meta(id)
+	now, before := m.clock(), s.mark()
+	var (
+		res model.PublishResult
+		t   *ticket
+	)
+	if command {
+		res, err = s.appendCommand(e, now)
+	} else if res, err = s.append(e, now); e.RunPolicy == model.RunPolicyEnqueue && errors.Is(err, ErrActiveRunExists) {
+		t, err = s.enqueue(e)
 	}
-	wakes := [2]chan struct{}{s.events.takeWake(evTop), s.commands.takeWake(cmdTop)}
+	m.release(id, s, before, now)
+	if t == nil {
+		return res, err
+	}
+	return s.await(ctx, t)
+}
+
+func (m *MemoryStorage) release(id string, s *stream, before mark, now time.Time) {
+	s.startQueued(now)
+	if active := s.runStart != 0; active != before.active {
+		if active {
+			m.active.Store(id, s)
+		} else {
+			m.active.Delete(id)
+		}
+	}
+	wakes := [2]chan struct{}{s.events.takeWake(before.ev), s.commands.takeWake(before.cmd)}
 	s.mu.Unlock()
 	for _, ch := range wakes {
 		if ch != nil {
 			close(ch)
 		}
 	}
-	return res, meta, err
 }
 
-func (m *MemoryStorage) RenewLease(ctx context.Context, id, runID string, ttl time.Duration) (model.SessionMeta, error) {
+func (m *MemoryStorage) RenewLease(ctx context.Context, id, runID string, ttl time.Duration) (model.Lease, error) {
 	s, err := m.lockStream(ctx, id)
 	if err != nil {
-		return model.SessionMeta{}, err
+		return model.Lease{}, err
 	}
 	defer s.mu.Unlock()
 	if s.runStart == 0 {
-		return model.SessionMeta{}, ErrNoActiveRun
+		return model.Lease{}, ErrNoActiveRun
 	}
 	if runID == "" || runID != s.runID {
-		return model.SessionMeta{}, ErrRunMismatch
+		return model.Lease{}, ErrRunMismatch
 	}
 	now := m.clock()
 	s.lease, s.leaseUntil, s.touchedAt = ttl, now.Add(ttl), now
-	return s.meta(id), nil
+	return model.Lease{TTLMs: ttl.Milliseconds(), ExpiresAt: s.leaseUntil.UTC()}, nil
+}
+
+func (m *MemoryStorage) SealExpiredRuns(ctx context.Context, idleTimeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.active.Range(func(k, v any) bool {
+		id, okID := k.(string)
+		s, okS := v.(*stream)
+		if okID && okS {
+			m.sealIfExpired(id, s, idleTimeout)
+		}
+		return true
+	})
+	return nil
+}
+
+func (m *MemoryStorage) sealIfExpired(id string, s *stream, idleTimeout time.Duration) {
+	s.mu.Lock()
+	if s.deleted {
+		s.mu.Unlock()
+		return
+	}
+	now, before := m.clock(), s.mark()
+	if reason, ok := s.expired(now, idleTimeout); ok {
+		_, _ = s.commit(model.Entry{Type: model.TypeRunFailed, Payload: reason}, now)
+	}
+	m.release(id, s, before, now)
 }
 
 func (m *MemoryStorage) Read(ctx context.Context, id string, commands bool, after uint64, limit int, dst []model.RawEvent) (model.Window, []model.RawEvent, <-chan struct{}, error) {
@@ -631,6 +760,7 @@ func (m *MemoryStorage) dropIfExpired(id string, s *stream, now time.Time) {
 	}
 	s.deleted = true
 	m.streams.Delete(id)
+	m.active.Delete(id)
 	for _, l := range [2]*orderedLog{&s.events, &s.commands} {
 		if l.wake != nil {
 			close(l.wake)
