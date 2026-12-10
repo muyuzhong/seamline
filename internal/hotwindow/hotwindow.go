@@ -137,7 +137,7 @@ func (r Retention) normalized() Retention {
 	}
 }
 
-func sizeOf(e model.Entry) int64 {
+func EntrySize(e model.Entry) int64 {
 	return int64(len(e.Payload)+len(e.Type)+len(e.RunID)+len(e.ParentRunID)+len(e.InterruptID)) + eventOverheadBytes
 }
 
@@ -433,7 +433,7 @@ func (s *stream) validateRunStart(e model.Entry) error {
 		return ErrActiveRunExists
 	case root.id == "":
 		return ErrRunNotInterruptible
-	case sizeOf(e) > s.limits.MaxActiveRunBytes:
+	case EntrySize(e) > s.limits.MaxActiveRunBytes:
 		return ErrActiveRunQuotaExceeded
 	}
 	return nil
@@ -491,7 +491,7 @@ func (s *stream) start(e model.Entry, now time.Time) (uint64, error) {
 		root := s.runs[0]
 		s.end(root, model.Entry{Type: model.TypeRunInterrupted, RunID: root.id, Payload: preemptedPayload}, now)
 	}
-	if !s.fits(sizeOf(e)) {
+	if !s.fits(EntrySize(e)) {
 		return 0, ErrActiveRunQuotaExceeded
 	}
 	r := &run{id: e.RunID, parent: e.ParentRunID, updatedAt: now}
@@ -507,7 +507,7 @@ func (s *stream) commit(r *run, e model.Entry, now time.Time) (uint64, error) {
 	if r == nil {
 		return s.push(e, now), nil
 	}
-	if !s.fits(sizeOf(e)) {
+	if !s.fits(EntrySize(e)) {
 		return 0, ErrActiveRunQuotaExceeded
 	}
 	if e.Type == model.TypeApprovalRequested && !slices.Contains(r.pending, e.InterruptID) {
@@ -536,7 +536,7 @@ func (s *stream) end(r *run, e model.Entry, now time.Time) uint64 {
 }
 
 func (s *stream) push(e model.Entry, now time.Time) uint64 {
-	size := sizeOf(e)
+	size := EntrySize(e)
 	if len(s.runs) > 0 {
 		s.runBytes += size
 	}
@@ -569,17 +569,17 @@ func (s *stream) appendCommand(e model.Entry, now time.Time) (model.PublishResul
 		return model.PublishResult{}, err
 	}
 	e.RunID = r.id
-	if e.Type != model.TypeCancel && e.Type != model.TypeApprovalResolved && !s.fits(sizeOf(e)) {
+	if e.Type != model.TypeCancel && e.Type != model.TypeApprovalResolved && !s.fits(EntrySize(e)) {
 		return model.PublishResult{}, ErrActiveRunQuotaExceeded
 	}
-	seq := s.commands.push(s.epoch, e, sizeOf(e), now)
+	seq := s.commands.push(s.epoch, e, EntrySize(e), now)
 	switch e.Type {
 	case model.TypeApprovalResolved:
 		r.pending = slices.DeleteFunc(r.pending, func(id string) bool { return id == e.InterruptID })
 	case model.TypeCancel:
 		for _, c := range s.subtree(r)[1:] {
 			e.RunID = c.id
-			s.commands.push(s.epoch, e, sizeOf(e), now)
+			s.commands.push(s.epoch, e, EntrySize(e), now)
 		}
 	}
 	s.commands.rememberIdem(e.IdempotencyKey, seq, now, posOr(e.IdempotencyTTL, s.limits.IdempotencyWindow))

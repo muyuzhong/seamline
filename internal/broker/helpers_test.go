@@ -1,7 +1,6 @@
 package broker
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -126,21 +125,6 @@ func recvEvent(t *testing.T, sub *testSub) model.Event {
 		t.Fatalf("expected an event, got cursor reset %+v", d.reset)
 	}
 	return d.event
-}
-
-func readAvailable(ctx context.Context, st *Stream) (*model.CursorReset, []model.Event, error) {
-	var reset *model.CursorReset
-	var out []model.Event
-	for {
-		r, evs, wait, err := st.Next(ctx)
-		reset = cmp.Or(reset, r)
-		for _, raw := range evs {
-			out = append(out, decodeEvent(raw))
-		}
-		if err != nil || wait != nil {
-			return reset, out, err
-		}
-	}
 }
 
 func readLog(ctx context.Context, s hotwindow.Storage, id string, commands bool, after uint64) ([]model.Event, error) {
