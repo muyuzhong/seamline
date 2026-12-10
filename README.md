@@ -262,11 +262,11 @@ All errors return JSON `{"error":"...","code":"..."}`:
 
 With `--redis-url`, run every instance with the same retention flags against a server with `maxmemory-policy noeviction`. Sessions spread over 1024 hash-tag buckets (`{bNNNN}`), so each write is one atomic script on one slot and all time-based rules use the Redis server clock. There is no in-memory fallback: if Redis is unreachable, requests fail. `subscriber_count` counts the local instance only.
 
-Operational limits measured on Valkey 9.2 (`internal/e2e` experiments):
+Operational limits measured on Valkey 9.2 (`internal/e2e` experiments; the Lua scripts also run on Redis 7.4):
 
-- **Asynchronous replication:** when a primary crashes, writes it acknowledged but had not yet replicated are lost, and the promoted replica hands out their seqs again in the same epoch. A client that resumes after new writes have passed its cursor does not notice, and an approval resolved in that window can be resolved again.
-- **Failover recovery:** after a primary crash, sessions on its slots fail until go-redis refreshes its slot map, which it does at most every 10 s (median about 9.6 s after the kill, against about 1.7 s for promotion). A planned `CLUSTER FAILOVER` recovers in under 1 s.
-- **Redis cost:** each live subscriber costs one read script per event (about 25 µs), and every instance runs 1024 tick scripts per second (about 1.3% of a Redis core while idle).
+- **Asynchronous replication:** when a primary crashes, writes it acknowledged but had not yet replicated are lost. The first write or reconnect on the new primary rotates the session epoch (any `master_replid` change does, planned failovers included), so clients get an explicit `cursor_reset` and replay the surviving window instead of silently skipping reused seqs: 30 crash trials produced no silent fork. An approval resolved in the lost window can still be resolved again.
+- **Failover recovery:** after a primary crash, the first network error makes go-redis refresh its slot map, so sessions on the lost slots serve again about 2 s after promotion (median 3.9 s after the kill, against 1.8 s for promotion). A planned `CLUSTER FAILOVER` recovers in about 1.4 s.
+- **Redis cost:** live subscribers of one session on the same instance share one read script per event (about 25 µs), so read cost grows with instances rather than subscribers. Every instance runs 1024 tick scripts per second (about 1.3% of a Redis core while idle).
 
 ---
 
@@ -306,7 +306,7 @@ Other useful targets: `make run`, `make test`, `make lint`, `make build`, `make 
 - **Phase 1 (Done):** Per-session actor broker, atomic catch-up to live handoff, slow-subscriber eviction, idle actor eviction, HTTP/SSE server, `simworker`, `gocognit <= 15` CI gates.
 - **Phase 2a (Done — Pure Event Cursor & Pinned Hot Window):** Payload-opaque `<epoch>:<seq>` cursor, per-session epochs + `MetaTTL`, pinned active-run ring buffer, three-tier byte quotas, `idempotency_key`, `event: cursor_reset`.
 - **Phase 2b (Done — Stateful Agent Control Plane):** `run_policy` (`reject` / `interrupt` / `enqueue`), `run_id` fencing, run-scoped resumable command stream (`cancel` / `steer`), atomic `interrupt_id` approval gates (`waiting_approval`), and worker heartbeat leases (`worker_lost`).
-- **Phase 3 (In progress — Scale-Out):** Nested sub-runs and the shared Redis/Valkey storage backend (done); multi-instance verification, publisher/subscriber token authentication, and `/metrics` observability (planned).
+- **Phase 3 (In progress — Scale-Out):** Nested sub-runs, the shared Redis/Valkey storage backend, and multi-instance failover verification (done); publisher/subscriber token authentication and `/metrics` observability (planned).
 
 ---
 

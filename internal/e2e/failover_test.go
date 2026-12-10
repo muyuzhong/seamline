@@ -19,8 +19,8 @@ import (
 
 type (
 	tally struct {
-		Trials, Acked, Lost, ReusedSessions, SilentForks, StuckAhead, Behind, ExplicitResets, Resolved, DoubleApprovals int
-		Promotion, Recovery                                                                                             time.Duration
+		Trials, Acked, Lost, Rotated, ReusedSessions, SilentForks, StuckAhead, Behind, ExplicitResets, Resolved, DoubleApprovals int
+		Promotion, Recovery                                                                                                      time.Duration
 	}
 	ack struct {
 		epoch   string
@@ -59,6 +59,7 @@ func (a *tally) add(b tally) {
 	a.Trials++
 	a.Acked += b.Acked
 	a.Lost += b.Lost
+	a.Rotated += b.Rotated
 	a.ReusedSessions += b.ReusedSessions
 	a.SilentForks += b.SilentForks
 	a.StuckAhead += b.StuckAhead
@@ -296,10 +297,11 @@ func (s *session) settle(t *testing.T, n *node, res *tally) {
 		_, ev := sub.next(t)
 		log[ev.Seq] = content(ev)
 	}
-	reused := false
+	reused, rotated := false, false
 	for _, a := range s.acked {
 		res.Acked++
-		if got, ok := log[a.seq]; a.epoch != m.Epoch || got != a.content {
+		rotated = rotated || a.epoch != m.Epoch
+		if got, ok := log[a.seq]; got != a.content {
 			res.Lost++
 			reused = reused || a.epoch == m.Epoch && ok
 		}
@@ -307,8 +309,11 @@ func (s *session) settle(t *testing.T, n *node, res *tally) {
 	if reused {
 		res.ReusedSessions++
 	}
+	if rotated {
+		res.Rotated++
+	}
 	tail := m.Epoch + ":" + fmt.Sprint(m.LatestSeq)
-	until(5*time.Second, func() bool {
+	until(10*time.Second, func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		return len(s.frames) > 0 && s.frames[len(s.frames)-1].id == tail

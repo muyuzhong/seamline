@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/muyuzhong/seamline/internal/hotwindow"
@@ -41,6 +42,21 @@ type (
 		retention hotwindow.Retention
 		clock     func() time.Time
 		newEpoch  func() string
+		mu        sync.Mutex
+		flights   map[readKey]*flight
+	}
+	readKey struct {
+		id       string
+		commands bool
+		after    uint64
+		limit    int
+	}
+	flight struct {
+		done chan struct{}
+		w    model.Window
+		evs  []model.RawEvent
+		wake <-chan struct{}
+		err  error
 	}
 )
 
@@ -80,7 +96,7 @@ func Open(url string, cluster bool, opts ...Option) (*Storage, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Storage{c: c, hub: newHub(c, cluster), prefix: "sl1", retention: hotwindow.Retention{}.Normalized(), newEpoch: func() string { return randomHex(6) }}
+	s := &Storage{c: c, hub: newHub(c, cluster), prefix: "sl1", retention: hotwindow.Retention{}.Normalized(), newEpoch: func() string { return randomHex(6) }, flights: map[readKey]*flight{}}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -129,7 +145,7 @@ func (s *Storage) session(ctx context.Context, op, id string, args ...any) ([]an
 	}
 	v, err := script.Run(ctx, s.c, []string{s.bucket(crc32.ChecksumIEEE([]byte(id)) % buckets)}, s.argv(op, id, args...)...).Slice()
 	if err != nil {
-		return nil, err
+		return nil, s.refresh(err)
 	}
 	if err, ok := codes[str(v[0])]; ok {
 		return nil, err
@@ -157,7 +173,16 @@ func (s *Storage) batch(ctx context.Context, keys []string, argv [][]any) ([]*re
 			cmds, err = run()
 		}
 	}
-	return cmds, err
+	return cmds, s.refresh(err)
+}
+
+func (s *Storage) refresh(err error) error {
+	var re redis.Error
+	if cc, ok := s.c.(*redis.ClusterClient); ok && err != nil && !errors.As(err, &re) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		// go-redis refreshes its slot map only on MOVED or every 10s, which would stall a dead primary's slots until then
+		cc.ReloadState(context.Background())
+	}
+	return err
 }
 
 func (s *Storage) everyBucket(ctx context.Context, op string, args ...any) ([]*redis.Cmd, error) {
@@ -296,6 +321,31 @@ func (s *Storage) Read(ctx context.Context, id string, commands bool, after uint
 	if err := checkArgs(ctx, id); err != nil {
 		return model.Window{}, dst, nil, err
 	}
+	// subscribers of one session on this instance share each read; every caller copies into its own dst
+	k := readKey{id, commands, after, limit}
+	s.mu.Lock()
+	f, joined := s.flights[k]
+	if !joined {
+		f = &flight{done: make(chan struct{})}
+		s.flights[k] = f
+	}
+	s.mu.Unlock()
+	if !joined {
+		f.w, f.evs, f.wake, f.err = s.read(context.WithoutCancel(ctx), id, commands, after, limit)
+		s.mu.Lock()
+		delete(s.flights, k)
+		s.mu.Unlock()
+		close(f.done)
+	}
+	select {
+	case <-f.done:
+		return f.w, append(dst, f.evs...), f.wake, f.err
+	case <-ctx.Done():
+		return model.Window{}, dst, nil, ctx.Err()
+	}
+}
+
+func (s *Storage) read(ctx context.Context, id string, commands bool, after uint64, limit int) (model.Window, []model.RawEvent, <-chan struct{}, error) {
 	kind, flag := kindEvents, "0"
 	if commands {
 		kind, flag = kindCommands, "1"
@@ -303,11 +353,12 @@ func (s *Storage) Read(ctx context.Context, id string, commands bool, after uint
 	wake := s.watch(id, kind)
 	v, err := s.session(ctx, "read", id, flag, after, limit)
 	if err != nil {
-		return model.Window{}, dst, nil, err
+		return model.Window{}, nil, nil, err
 	}
 	w := model.Window{Epoch: str(v[1]), EarliestSeq: uint64(num(v[2])), LatestSeq: uint64(num(v[3])), ActiveRunStartSeq: uint64(num(v[4]))}
-	last := after
-	for _, x := range list(v[5]) {
+	recs := list(v[5])
+	dst, last := make([]model.RawEvent, 0, len(recs)), after
+	for _, x := range recs {
 		rec := list(x)
 		fields := list(rec[1])
 		last, _ = strconv.ParseUint(strings.TrimSuffix(str(rec[0]), "-0"), 10, 64)

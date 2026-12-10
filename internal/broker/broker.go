@@ -366,7 +366,7 @@ func (st *Stream) Next(ctx context.Context) (*model.CursorReset, []model.RawEven
 	}
 	w, evs, wait, err := st.b.store.Read(ctx, st.id, st.isCmd, st.cursor, streamBatch, st.buf[:0])
 	st.buf = evs
-	if err == nil && (w.Epoch != st.Epoch || st.cursor+1 < w.EarliestSeq) {
+	if err == nil && (w.Epoch != st.Epoch || st.cursor+1 < w.EarliestSeq || st.cursor > w.LatestSeq) {
 		err = ErrInsufficientState
 	}
 	if err != nil {

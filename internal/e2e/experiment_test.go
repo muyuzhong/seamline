@@ -72,7 +72,7 @@ func command(addr string, args ...string) (string, error) {
 	return "", fmt.Errorf("unexpected reply %q", line)
 }
 
-func serverStats(tb testing.TB, addr string) (scriptUsec, cpuUsec float64) {
+func serverStats(tb testing.TB, addr string) (scripts, scriptUsec, cpuUsec float64) {
 	tb.Helper()
 	info, err := command(addr, "INFO", "everything")
 	if err != nil {
@@ -89,10 +89,13 @@ func serverStats(tb testing.TB, addr string) (scriptUsec, cpuUsec float64) {
 				if n, ok := strings.CutPrefix(kv, "usec="); ok {
 					scriptUsec, _ = strconv.ParseFloat(n, 64)
 				}
+				if n, ok := strings.CutPrefix(kv, "calls="); ok {
+					scripts, _ = strconv.ParseFloat(n, 64)
+				}
 			}
 		}
 	}
-	return scriptUsec, cpuUsec
+	return scripts, scriptUsec, cpuUsec
 }
 
 func BenchmarkRedisFanout(b *testing.B) {
@@ -134,7 +137,7 @@ func fanout(b *testing.B, subs, rate int) {
 		}()
 	}
 	reads.Store(0)
-	script0, cpu0 := serverStats(b, u.Host)
+	calls0, script0, cpu0 := serverStats(b, u.Host)
 	b.ResetTimer()
 	start, tick := time.Now(), time.Second/time.Duration(max(rate, 1))
 	for i := 0; i < b.N; i++ {
@@ -154,12 +157,13 @@ func fanout(b *testing.B, subs, rate int) {
 	}
 	elapsed := time.Since(start)
 	b.StopTimer()
-	script1, cpu1 := serverStats(b, u.Host)
+	calls1, script1, cpu1 := serverStats(b, u.Host)
 	n := float64(b.N)
 	b.ReportMetric(n/elapsed.Seconds(), "ev/s")
 	b.ReportMetric((script1-script0)/n, "script-µs/ev")
 	b.ReportMetric((cpu1-cpu0)/n, "redis-cpu-µs/ev")
 	b.ReportMetric(float64(reads.Load())/n, "reads/ev")
+	b.ReportMetric((calls1-calls0)/n, "scripts/ev")
 	if len(all) > 0 {
 		slices.Sort(all)
 		b.ReportMetric(float64(all[len(all)/2].Microseconds())/1e3, "p50-ms")
