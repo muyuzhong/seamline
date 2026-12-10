@@ -11,6 +11,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+var errSlotMoved = errors.New("slot moved")
+
 const (
 	kindEvents = iota
 	kindCommands
@@ -98,6 +100,12 @@ func (h *hub) release(channel string, w *watch) {
 	delete(h.subs, channel)
 }
 
+func (h *hub) watched(channel string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.subs[channel] != nil
+}
+
 func (h *hub) fire(channel, kinds string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -121,6 +129,9 @@ func (h *hub) receive(shard uint32, ps *redis.PubSub) {
 		case *redis.Subscription:
 			if m.Kind == "ssubscribe" {
 				h.fire(m.Channel, "ecq")
+			} else if h.watched(m.Channel) {
+				// the server gave the slot away (failover, resharding): readers must re-subscribe on the new owner
+				err = errSlotMoved
 			}
 		case *redis.Message:
 			h.fire(m.Channel, m.Payload)

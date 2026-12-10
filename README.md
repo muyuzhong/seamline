@@ -262,6 +262,12 @@ All errors return JSON `{"error":"...","code":"..."}`:
 
 With `--redis-url`, run every instance with the same retention flags against a server with `maxmemory-policy noeviction`. Sessions spread over 1024 hash-tag buckets (`{bNNNN}`), so each write is one atomic script on one slot and all time-based rules use the Redis server clock. There is no in-memory fallback: if Redis is unreachable, requests fail. `subscriber_count` counts the local instance only.
 
+Operational limits measured on Valkey 9.2 (`internal/e2e` experiments):
+
+- **Asynchronous replication:** when a primary crashes, writes it acknowledged but had not yet replicated are lost, and the promoted replica hands out their seqs again in the same epoch. A client that resumes after new writes have passed its cursor does not notice, and an approval resolved in that window can be resolved again.
+- **Failover recovery:** after a primary crash, sessions on its slots fail until go-redis refreshes its slot map, which it does at most every 10 s (median about 9.6 s after the kill, against about 1.7 s for promotion). A planned `CLUSTER FAILOVER` recovers in under 1 s.
+- **Redis cost:** each live subscriber costs one read script per event (about 25 µs), and every instance runs 1024 tick scripts per second (about 1.3% of a Redis core while idle).
+
 ---
 
 ## Project Layout & Verification
@@ -275,6 +281,7 @@ internal/redisstore/  Redis/Valkey Storage: one Lua script per operation, per-bu
 internal/storagetest/ Storage contract suite shared by both backends (including a randomized two-handle model trial)
 internal/broker/      Stateless broker: request validation, cursor-pulled streams (one loop for replay and live), sweeper
 internal/server/      REST + W3C SSE handler, pooled buffers, CORS & error mapping
+internal/e2e/         Multi-instance end-to-end tests plus the fan-out benchmark and failover experiment
 invariants_test.go    Executable architecture checks (go 1.23, go-redis only in redisstore, layered imports, lock hierarchy, wire safety)
 ```
 
@@ -287,7 +294,7 @@ make check
 The Redis/Valkey contract runs when `SEAMLINE_TEST_REDIS_URL` is set (add `SEAMLINE_TEST_REDIS_CLUSTER=1` for a cluster seed):
 
 ```bash
-SEAMLINE_TEST_REDIS_URL=redis://localhost:6379/0 go test -race ./internal/redisstore/
+SEAMLINE_TEST_REDIS_URL=redis://localhost:6379/0 go test -race ./internal/redisstore/ ./internal/e2e/ ./cmd/seamline/
 ```
 
 Other useful targets: `make run`, `make test`, `make lint`, `make build`, `make help`. See [AGENTS.md](AGENTS.md) for repository agent instructions.

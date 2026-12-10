@@ -262,6 +262,12 @@ data: {"error":"insufficient_state"}
 
 启用 `--redis-url` 时，所有实例须使用相同的保留参数，服务端须配置 `maxmemory-policy noeviction`。会话按 1024 个 hash tag 桶（`{bNNNN}`）分布，每次写入都是单 slot 上的一段原子脚本，所有时间规则统一使用 Redis 服务端时钟。不提供内存降级：Redis 不可用时请求直接报错。`subscriber_count` 只统计本实例。
 
+运维限制（Valkey 9.2 上由 `internal/e2e` 实验实测）：
+
+- **异步复制：** 主节点崩溃时，它已确认但尚未复制的写入会丢失，晋升的副本会在同一 epoch 内重新分配这些 seq。客户端如果在新写入越过其游标之后才续传，不会察觉；这段时间内已处理的审批也可能被再次处理。
+- **故障恢复：** 主节点崩溃后，其 slot 上的会话会一直报错，直到 go-redis 刷新 slot 映射，而它最多每 10 秒才刷新一次（实测中位数约为强杀后 9.6 秒，而晋升本身约 1.7 秒）。计划内的 `CLUSTER FAILOVER` 1 秒内恢复。
+- **Redis 开销：** 每个在线订阅者每个事件要执行一次读脚本（约 25 µs）；每个实例每秒执行 1024 次 tick 脚本（空闲时约占 Redis 单核的 1.3%）。
+
 ---
 
 ## 目录结构与测试验证
@@ -275,6 +281,7 @@ internal/redisstore/  Redis/Valkey Storage：每个操作一段 Lua 脚本、按
 internal/storagetest/ 两个后端共用的 Storage 契约测试（含双句柄随机状态机测试）
 internal/broker/      无状态 broker：请求校验、按游标拉取的订阅流（补发与实时共用一个循环）、后台清扫器
 internal/server/      REST + W3C SSE 传输层、缓冲池、CORS 与错误映射
+internal/e2e/         多实例端到端测试，以及扇出基准与主从切换实验
 invariants_test.go    可执行架构守卫（go 1.23、仅 redisstore 可引入 go-redis、分层包依赖边界、锁顺序与帧安全静态检查）
 ```
 
@@ -287,7 +294,7 @@ make check
 设置 `SEAMLINE_TEST_REDIS_URL` 后会对 Redis/Valkey 运行同一套契约测试（Cluster 种子地址再加 `SEAMLINE_TEST_REDIS_CLUSTER=1`）：
 
 ```bash
-SEAMLINE_TEST_REDIS_URL=redis://localhost:6379/0 go test -race ./internal/redisstore/
+SEAMLINE_TEST_REDIS_URL=redis://localhost:6379/0 go test -race ./internal/redisstore/ ./internal/e2e/ ./cmd/seamline/
 ```
 
 常用命令：`make run`、`make test`、`make lint`、`make build`、`make help`。仓库 Agent 指令见 [AGENTS.md](AGENTS.md)。
