@@ -86,16 +86,17 @@ func (r PublishResult) Cursor() Cursor { return Cursor{Epoch: r.Epoch, Seq: r.Se
 
 type (
 	Entry struct {
-		Type, RunID, InterruptID, IdempotencyKey string
-		RunPolicy                                RunPolicy
-		Payload                                  json.RawMessage
-		IdempotencyTTL                           time.Duration
+		Type, RunID, ParentRunID, InterruptID, IdempotencyKey string
+		RunPolicy                                             RunPolicy
+		Payload                                               json.RawMessage
+		IdempotencyTTL                                        time.Duration
 	}
 	Event struct {
 		Seq         uint64          `json:"seq"`
 		Epoch       string          `json:"epoch"`
 		Type        string          `json:"type"`
 		RunID       string          `json:"run_id,omitempty"`
+		ParentRunID string          `json:"parent_run_id,omitempty"`
 		InterruptID string          `json:"interrupt_id,omitempty"`
 		Payload     json.RawMessage `json:"payload,omitempty"`
 		CreatedAt   time.Time       `json:"created_at"`
@@ -103,6 +104,7 @@ type (
 	PublishRequest struct {
 		Type           string          `json:"type"`
 		RunID          string          `json:"run_id,omitempty"`
+		ParentRunID    string          `json:"parent_run_id,omitempty"`
 		InterruptID    string          `json:"interrupt_id,omitempty"`
 		RunPolicy      RunPolicy       `json:"run_policy,omitempty"`
 		Payload        json.RawMessage `json:"payload,omitempty"`
@@ -134,6 +136,12 @@ type (
 		TTLMs     int64     `json:"ttl_ms"`
 		ExpiresAt time.Time `json:"expires_at"`
 	}
+	SubRun struct {
+		RunID       string `json:"run_id"`
+		ParentRunID string `json:"parent_run_id"`
+		StartSeq    uint64 `json:"start_seq"`
+		Lease       *Lease `json:"lease,omitempty"`
+	}
 	HeartbeatRequest struct {
 		RunID      string `json:"run_id"`
 		LeaseTTLMs int64  `json:"lease_ttl_ms,omitempty"`
@@ -149,6 +157,7 @@ type (
 		PendingInterruptIDs []string     `json:"pending_interrupt_ids,omitempty"`
 		QueuedRunIDs        []string     `json:"queued_run_ids,omitempty"`
 		Lease               *Lease       `json:"lease,omitempty"`
+		SubRuns             []SubRun     `json:"sub_runs,omitempty"`
 		CommandEarliestSeq  uint64       `json:"command_earliest_seq"`
 		CommandLatestSeq    uint64       `json:"command_latest_seq"`
 		CreatedAt           time.Time    `json:"created_at"`

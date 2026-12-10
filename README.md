@@ -20,7 +20,7 @@ Streaming an AI agent over Server-Sent Events breaks the moment a user hits **F5
 - **One cursor for every event (`<epoch>:<seq>`):** Payloads are opaque `json.RawMessage` bytes (text deltas, partial tool-call JSON, reasoning chunks, status events). Every SSE frame carries `id: <epoch>:<seq>`, so reconnecting with `Last-Event-ID` or `?after_seq=` resumes at the exact next event with zero duplicate replay.
 - **Pinned active runs:** Everything between `run_started` and its terminal event (`run_finished`, `run_failed`, `run_interrupted`) is exempt from `HistoryTTL` and `MaxHistoryBytes` eviction. Mid-run reloads always replay the full uncommitted run.
 - **Explicit gap protocol (`cursor_reset`):** Cursors from a previous epoch, evicted history, or beyond the stream head receive an explicit `event: cursor_reset` first frame, followed by the retained window and live stream on the same connection — never silent data loss.
-- **Stateful run control plane:** Enforces one active run per session (`run_policy`: `reject`, atomic `interrupt`, or FIFO `enqueue`), optional `run_id` fencing against stale workers, and a resumable command stream (`cancel`, `steer`, or custom commands).
+- **Stateful run control plane:** Enforces one active root run per session (`run_policy`: `reject`, atomic `interrupt`, or FIFO `enqueue`), nested sub-runs (`parent_run_id`) that give cross-Pod sub-workers their own lease, terminal event and command target and end bottom-up with their parent in one commit, optional `run_id` fencing against stale workers, and a resumable command stream (`cancel`, `steer`, or custom commands).
 - **Atomic human-in-the-loop approvals & worker leases:** Parallel `approval_requested` gates keyed by `interrupt_id` resolve via atomic CAS (`409 approval_not_pending` on duplicate clicks from another tab). Heartbeating workers hold a lease (`POST /heartbeat`) so they can wait indefinitely for humans while crashed workers are sealed promptly as `worker_lost`.
 - **Production guards out of the box:** Three-tier byte quotas (`MaxEventBytes`, `MaxActiveRunBytes`, `MaxHistoryBytes`), `idempotency_key` retry deduplication, pull-based fan-out (every subscriber reads the shared log by cursor, so a slow client never blocks writers or other subscribers), and automatic idle-run sealing.
 
@@ -146,6 +146,23 @@ Waiting `enqueue` calls are listed in order in `queued_run_ids` of `GET /v1/sess
 </details>
 
 <details>
+<summary><strong>Cross-Pod sub-workers (sub-runs)</strong></summary>
+
+```bash
+curl -s -X POST http://localhost:8080/v1/sessions/demo-3/events -H 'Content-Type: application/json' -d '{"type":"run_started","run_id":"root"}'
+curl -s -X POST http://localhost:8080/v1/sessions/demo-3/events -H 'Content-Type: application/json' -d '{"type":"run_started","run_id":"search","parent_run_id":"root"}'
+curl -s -X POST http://localhost:8080/v1/sessions/demo-3/heartbeat -H 'Content-Type: application/json' -d '{"run_id":"search"}'
+curl -s -X POST http://localhost:8080/v1/sessions/demo-3/commands -H 'Content-Type: application/json' -d '{"type":"cancel"}'  # one cancel for root, one for search
+```
+
+- A sub-run's `run_started` carries a `run_id` and a `parent_run_id` naming any active run (sub-runs nest), and takes no `run_policy`. Parent and sub-run events share one event stream and cursor, so a frontend builds the tree from `parent_run_id` over a single connection; `sub_runs` in `GET /v1/sessions/{id}` lists the active ones.
+- Each sub-run has its own lease and idle timer, so a crashed sub-worker seals only its own subtree. A parent that publishes nothing while it waits for its sub-runs must hold a lease.
+- When any run ends (terminal event, sealing or preemption), its active descendants get `run_interrupted {"reason":"parent_ended"}` bottom-up in the same commit, right before its own terminal event.
+- Commands address a run by `run_id` (empty means the root run). `cancel` is also written for every active descendant of its target; `approval_resolved` without `run_id` goes to the run holding its `interrupt_id`. An `interrupt_id` can be pending on one run at a time; requesting it from another run returns `409 run_mismatch`.
+
+</details>
+
+<details>
 <summary><strong>Raw HTTP API with <code>curl</code></strong></summary>
 
 ```bash
@@ -208,10 +225,10 @@ data: {"error":"insufficient_state"}
 | `POST /v1/sessions` | Optional `{"session_id":"..."}` | `201` `SessionMeta` (auto-generates ID when omitted). |
 | `GET /v1/sessions` | — | `200` list of `{meta, subscriber_count}` snapshots. |
 | `GET /v1/sessions/{id}` | — | `200` `{meta, subscriber_count}` or `404 not_found`. |
-| `POST /v1/sessions/{id}/events` | `{"type","run_id?","interrupt_id?","run_policy?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}`. `run_policy` (`run_started` only): `reject` (default), `interrupt`, or `enqueue` (`interrupt`/`enqueue` require `run_id`). When the active run has a `run_id`, subsequent events must carry that `run_id`; terminal events and `approval_requested` (requires `interrupt_id`) require an active run. |
+| `POST /v1/sessions/{id}/events` | `{"type","run_id?","parent_run_id?","interrupt_id?","run_policy?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}`. `run_policy` (`run_started` only): `reject` (default), `interrupt`, or `enqueue` (`interrupt`/`enqueue` require `run_id`). `parent_run_id` (`run_started` only, requires `run_id`, no `run_policy`) starts a sub-run under that active run. While runs are active, events must carry the `run_id` of one of them (omit it only under a root run without `run_id`); terminal events and `approval_requested` (requires `interrupt_id`) require an active run. |
 | `GET /v1/sessions/{id}/stream` | `Last-Event-ID` or `?after_seq=<epoch>:<seq>` | `200` `text/event-stream` resumable event feed. |
-| `POST /v1/sessions/{id}/commands` | `{"type","run_id?","interrupt_id?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}` (command seq). Requires an active run. `cancel` and `approval_resolved` are exempt from `MaxActiveRunBytes`. |
-| `GET /v1/sessions/{id}/commands/stream` | `Last-Event-ID` or `?after_seq=<epoch>:<seq>` | `200` `text/event-stream` of the active run's commands (cleared on run end while keeping command seq). |
+| `POST /v1/sessions/{id}/commands` | `{"type","run_id?","interrupt_id?","payload?","idempotency_key?"}` | `200` `{"epoch","seq","deduplicated?"}` (command seq). Requires an active run; an empty `run_id` targets the root run, and `approval_resolved` without `run_id` goes to the run holding its `interrupt_id`. `cancel` is also written for every active descendant of its target. `cancel` and `approval_resolved` are exempt from `MaxActiveRunBytes`. |
+| `GET /v1/sessions/{id}/commands/stream` | `Last-Event-ID` or `?after_seq=<epoch>:<seq>` | `200` `text/event-stream` of the active runs' commands (cleared when the root run ends while keeping command seq). |
 | `POST /v1/sessions/{id}/heartbeat` | `{"run_id","lease_ttl_ms?"}` | `200` `{"ttl_ms","expires_at"}`. No seq, no SSE frame; TTL defaults to `--lease-ttl` and caps at `--run-idle-timeout`. |
 
 ### Error Responses
@@ -220,7 +237,7 @@ All errors return JSON `{"error":"...","code":"..."}`:
 
 | HTTP Status | Error `code` | Meaning |
 | :---: | :--- | :--- |
-| `400` | `invalid_request` | Missing `type`/`run_id`/`interrupt_id`, invalid JSON or trailing data, unknown/misplaced `run_policy`, negative `lease_ttl_ms`, malformed cursor. |
+| `400` | `invalid_request` | Missing `type`/`run_id`/`interrupt_id`, invalid JSON or trailing data, unknown/misplaced `run_policy` or `parent_run_id`, negative `lease_ttl_ms`, malformed cursor. |
 | `404` | `not_found` | Session does not exist (`GET /v1/sessions/{id}`). |
 | `409` | `active_run_exists` / `run_not_interruptible` / `no_active_run` / `run_mismatch` / `approval_not_pending` | Run guard, fencing, preemption of an unfenced run, or already-resolved approval gate. |
 | `413` | `event_too_large` / `active_run_quota_exceeded` | Payload/body over `--max-event-bytes` or active run over `--max-active-run-bytes`. |
@@ -237,7 +254,7 @@ All errors return JSON `{"error":"...","code":"..."}`:
 | `--lease-ttl` | `30s` | Default heartbeat lease TTL (capped at `--run-idle-timeout`) |
 | `--history-ttl` | `15m` | Evict finished-run history older than this (latest run measured from its end) |
 | `--max-history-bytes` | `8388608` (8 MiB) | Per-session byte cap for finished-run history |
-| `--max-active-run-bytes` | `16777216` (16 MiB) | Per-session byte cap for the pinned active run (events + commands) |
+| `--max-active-run-bytes` | `16777216` (16 MiB) | Per-session byte cap for the pinned active run and its sub-runs (events + commands) |
 | `--meta-ttl` | `24h` | Drop idle session stream metadata and rotate epoch |
 
 ---
@@ -248,7 +265,7 @@ All errors return JSON `{"error":"...","code":"..."}`:
 cmd/seamline/         HTTP/SSE server entrypoint & graceful shutdown
 cmd/simworker/        Reference agent worker (retries, leases, commands, approvals, run policies)
 internal/model/       Wire/domain types & <epoch>:<seq> cursor parser
-internal/hotwindow/   Storage interface & MemoryStorage: per-stream ring buffer of pre-encoded events, change notification, FIFO run queue, run sealing
+internal/hotwindow/   Storage interface & MemoryStorage: per-stream ring buffer of pre-encoded events, change notification, run tree, FIFO run queue, run sealing
 internal/broker/      Stateless broker: request validation, cursor-pulled streams (one loop for replay and live), sweeper
 internal/server/      REST + W3C SSE handler, pooled buffers, CORS & error mapping
 invariants_test.go    Executable architecture checks (go 1.23 stdlib-only, 4-layer imports, lock hierarchy, wire safety)

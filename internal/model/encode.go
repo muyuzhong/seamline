@@ -37,6 +37,10 @@ func AppendEventJSON(dst []byte, ev *Event) []byte {
 		dst = append(dst, `,"run_id":`...)
 		dst = AppendJSONString(dst, ev.RunID)
 	}
+	if ev.ParentRunID != "" {
+		dst = append(dst, `,"parent_run_id":`...)
+		dst = AppendJSONString(dst, ev.ParentRunID)
+	}
 	if ev.InterruptID != "" {
 		dst = append(dst, `,"interrupt_id":`...)
 		dst = AppendJSONString(dst, ev.InterruptID)
