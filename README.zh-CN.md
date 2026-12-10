@@ -1,12 +1,12 @@
 # Seamline
 
-**纯 Go 实现的可恢复 AI 流式代理——单调事件游标、活跃轮锁定、标准 SSE 与有状态 Agent 控制面（零外部依赖）。**
+**纯 Go 实现的可恢复 AI 流式代理——单调事件游标、活跃轮锁定、标准 SSE 与有状态 Agent 控制面（单二进制，可选 Redis/Valkey 共享存储）。**
 
 [English](README.md) | 简体中文
 
 [![CI](https://github.com/muyuzhong/seamline/actions/workflows/ci.yml/badge.svg)](https://github.com/muyuzhong/seamline/actions/workflows/ci.yml)
 [![Go 1.23+](https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go&logoColor=white)](go.mod)
-[![零外部依赖](https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-%E4%BB%85%E6%A0%87%E5%87%86%E5%BA%93-2ea44f)](go.mod)
+[![依赖](https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-%E6%A0%87%E5%87%86%E5%BA%93%20%2B%20go--redis-2ea44f)](go.mod)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 
 ---
@@ -15,7 +15,7 @@
 
 用 Server-Sent Events（SSE）向前端流式推送 AI Agent 输出时，只要用户按下 **F5**、切换网络或打开第二个标签页，正在生成的半截内容就会丢失——因为业务主数据库通常只在一轮任务彻底结束后才落库。
 
-**Seamline** 是一个零外部依赖、单二进制运行的短期热恢复窗口与 Agent 控制面，架设在后台 AI Worker 与客户端之间：
+**Seamline** 是一个单二进制运行的短期热恢复窗口与 Agent 控制面，架设在后台 AI Worker 与客户端之间；会话默认保存在进程内存中，无状态多 Pod 部署时改存 Redis/Valkey：
 
 - **全链路统一游标（`<epoch>:<seq>`）：** 所有事件载荷均为透明的 `json.RawMessage`（文本增量、并行工具调用的半截 JSON 参数碎片、思考过程、状态事件等）。每帧业务 SSE 都携带 `id: <epoch>:<seq>`，客户端通过 `Last-Event-ID` 或 `?after_seq=` 重连即可从下一条精确续传，零重传、零遗漏。
 - **活跃轮防截断锁定：** 从 `run_started` 到终态事件（`run_finished` / `run_failed` / `run_interrupted`）之间的全部事件免疫 `HistoryTTL` 与 `MaxHistoryBytes` 淘汰，中途刷新总能完整补发尚未落入主库的当前轮。
@@ -23,6 +23,7 @@
 - **有状态会话控制面：** 同一会话同时只允许一个根轮运行，通过 `run_policy` 支持 `reject`（默认拒绝）、`interrupt`（单次原子提交顶替当前轮）与 `enqueue`（FIFO 排队并在当前轮结束后无缝接棒）；根轮下可挂多层子 Run（`parent_run_id`），让跨 Pod 的并行子 Worker 各自持有租约、终态与命令目标，父轮结束时在同一次提交里自底向上级联收尾；配合可选 `run_id` 栅栏拦截过期 Worker，并提供可续传的反向命令流（`cancel` / `steer` 或自定义命令）。
 - **原子人工审批与 Worker 心跳租约：** 支持按 `interrupt_id` 挂起多个并行审批门禁（`waiting_approval`），多端连点由底层 CAS 保证全局严格放行首次（其余返回 `409 approval_not_pending`）；持心跳租约（`POST /heartbeat`）的 Worker 可无限等待人工审批，一旦崩溃失联则在租约到期后自动封存为 `worker_lost`。
 - **生产级防护开箱即用：** 三层字节配额（`MaxEventBytes`、`MaxActiveRunBytes`、`MaxHistoryBytes`）、`idempotency_key` 重试去重、拉取式扇出（每个订阅者按游标读取共享日志，慢客户端既不阻塞写入也不拖累其他订阅者），以及静默僵尸轮自动封存。
+- **无状态多实例模式：** 指定 `--redis-url` 后全部会话状态改存 Redis 或 Valkey（每次写入是一段原子 Lua 脚本，唤醒走分片 Pub/Sub），任意实例都能服务任意会话，排队轮也能跨实例接棒。
 
 ---
 
@@ -58,7 +59,7 @@
 
 ## 快速上手
 
-环境要求：**Go 1.23+**（仅依赖 Go 标准库）。
+环境要求：**Go 1.23+**。可选的共享存储需要 Redis ≥ 7.0 或 Valkey ≥ 7.2。
 
 ### 1. 启动服务
 
@@ -256,6 +257,10 @@ data: {"error":"insufficient_state"}
 | `--max-history-bytes` | `8388608`（8 MiB） | 单会话已完结历史区字节上限 |
 | `--max-active-run-bytes` | `16777216`（16 MiB） | 单会话锁定活跃轮（含全部子 Run）字节上限（含事件与命令） |
 | `--meta-ttl` | `24h` | 空闲会话元数据整体回收并轮换 `epoch` 的时间 |
+| `--redis-url` | *（空）* | 通过 Redis 或 Valkey 在多实例间共享会话（`redis://` / `rediss://` URL）；为空时保存在进程内存 |
+| `--redis-cluster` | `false` | 把 `--redis-url` 视为 Redis Cluster 种子地址（其余节点用 `?addr=host:port` 追加） |
+
+启用 `--redis-url` 时，所有实例须使用相同的保留参数，服务端须配置 `maxmemory-policy noeviction`。会话按 1024 个 hash tag 桶（`{bNNNN}`）分布，每次写入都是单 slot 上的一段原子脚本，所有时间规则统一使用 Redis 服务端时钟。不提供内存降级：Redis 不可用时请求直接报错。`subscriber_count` 只统计本实例。
 
 ---
 
@@ -266,15 +271,23 @@ cmd/seamline/         HTTP/SSE 服务入口与优雅关闭
 cmd/simworker/        参考 Agent Worker CLI（幂等重试、心跳租约、命令流、审批门禁、并发策略）
 internal/model/       领域/传输类型与 <epoch>:<seq> 游标解析
 internal/hotwindow/   Storage 接口与 MemoryStorage：按流加锁的预编码事件环形缓冲、变更通知、Run 树、FIFO 排队与超时封存
+internal/redisstore/  Redis/Valkey Storage：每个操作一段 Lua 脚本、按桶的到期索引、分片 Pub/Sub 唤醒中心
+internal/storagetest/ 两个后端共用的 Storage 契约测试（含双句柄随机状态机测试）
 internal/broker/      无状态 broker：请求校验、按游标拉取的订阅流（补发与实时共用一个循环）、后台清扫器
 internal/server/      REST + W3C SSE 传输层、缓冲池、CORS 与错误映射
-invariants_test.go    可执行架构守卫（go 1.23 零依赖、四层包依赖边界、锁顺序与帧安全静态检查）
+invariants_test.go    可执行架构守卫（go 1.23、仅 redisstore 可引入 go-redis、分层包依赖边界、锁顺序与帧安全静态检查）
 ```
 
 运行完整验证门禁（包含 `gofmt`、`go vet`、`golangci-lint`（`gocognit <= 15`）、`go test -race -count=2 ./...` 以及 `CGO_ENABLED=0` 静态编译）：
 
 ```bash
 make check
+```
+
+设置 `SEAMLINE_TEST_REDIS_URL` 后会对 Redis/Valkey 运行同一套契约测试（Cluster 种子地址再加 `SEAMLINE_TEST_REDIS_CLUSTER=1`）：
+
+```bash
+SEAMLINE_TEST_REDIS_URL=redis://localhost:6379/0 go test -race ./internal/redisstore/
 ```
 
 常用命令：`make run`、`make test`、`make lint`、`make build`、`make help`。仓库 Agent 指令见 [AGENTS.md](AGENTS.md)。
@@ -286,7 +299,7 @@ make check
 - **Phase 1（已完成）：** 每会话 Actor 代理、原子追赶切换实时流、慢消费者踢除、空闲 Actor 驱逐、HTTP/SSE 服务、`simworker`、`gocognit <= 15` CI 门禁。
 - **Phase 2a（已完成 · 纯事件游标与热窗口）：** 载荷透明 `<epoch>:<seq>` 游标、每会话独立 `epoch` + `MetaTTL`、活跃轮锁定环形缓冲、三层硬字节配额、`idempotency_key`、`event: cursor_reset`。
 - **Phase 2b（已完成 · 有状态控制面）：** `run_policy`（`reject` / `interrupt` / `enqueue`）、`run_id` 栅栏、按轮限定的可续传命令流（`cancel` / `steer`）、`interrupt_id` 原子审批门禁（`waiting_approval`）与 Worker 心跳租约（`worker_lost`）。
-- **Phase 3（规划中 · 水平扩展）：** 可插拔 `RedisStorage` 后端（Redis Streams + `EXPIRE` + 透明微批管道）、发布/订阅分离鉴权令牌，以及 `/metrics` 可观测指标。
+- **Phase 3（进行中 · 水平扩展）：** 多层子 Run 与 Redis/Valkey 共享存储后端（已完成）；多实例验证、发布/订阅分离鉴权令牌与 `/metrics` 可观测指标（规划中）。
 
 ---
 

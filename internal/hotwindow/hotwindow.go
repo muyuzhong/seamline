@@ -129,7 +129,7 @@ func posOr[T int64 | time.Duration](v, def T) T {
 	return v
 }
 
-func (r Retention) normalized() Retention {
+func (r Retention) Normalized() Retention {
 	return Retention{
 		HistoryTTL: posOr(r.HistoryTTL, DefaultHistoryTTL), MaxHistoryBytes: posOr(r.MaxHistoryBytes, DefaultMaxHistoryBytes),
 		MaxActiveRunBytes: posOr(r.MaxActiveRunBytes, DefaultMaxActiveRunBytes), MetaTTL: posOr(r.MetaTTL, DefaultMetaTTL),
@@ -607,7 +607,7 @@ func (s *stream) evictable(r *record, now time.Time) bool {
 }
 
 func WithRetention(r Retention) Option {
-	return func(m *MemoryStorage) { m.retention = r.normalized() }
+	return func(m *MemoryStorage) { m.retention = r.Normalized() }
 }
 func WithClock(fn func() time.Time) Option    { return func(m *MemoryStorage) { m.clock = fn } }
 func WithEpochSource(fn func() string) Option { return func(m *MemoryStorage) { m.newEpoch = fn } }
@@ -616,7 +616,7 @@ var _ Storage = (*MemoryStorage)(nil)
 
 func NewMemoryStorage(opts ...Option) *MemoryStorage {
 	m := &MemoryStorage{
-		retention: Retention{}.normalized(), clock: time.Now,
+		retention: Retention{}.Normalized(), clock: time.Now,
 		newEpoch: func() string { var b [6]byte; _, _ = rand.Read(b[:]); return hex.EncodeToString(b[:]) },
 	}
 	for _, opt := range opts {

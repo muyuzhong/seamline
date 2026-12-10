@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/muyuzhong/seamline/actions/workflows/ci.yml/badge.svg)](https://github.com/muyuzhong/seamline/actions/workflows/ci.yml)
 [![Go 1.23+](https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go&logoColor=white)](go.mod)
-[![Zero Dependencies](https://img.shields.io/badge/Dependencies-stdlib%20only-2ea44f)](go.mod)
+[![Dependencies](https://img.shields.io/badge/Dependencies-stdlib%20%2B%20go--redis-2ea44f)](go.mod)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 
 ---
@@ -15,7 +15,7 @@ English | [简体中文](README.zh-CN.md)
 
 Streaming an AI agent over Server-Sent Events breaks the moment a user hits **F5**, switches networks, or opens a second tab: the in-flight response vanishes because your primary database only persists a turn after it completes.
 
-**Seamline** is a zero-dependency, single-binary hot recovery window and control plane that sits between AI workers and clients:
+**Seamline** is a single-binary hot recovery window and control plane that sits between AI workers and clients, keeping sessions in process memory or, for stateless multi-Pod deployments, in Redis/Valkey:
 
 - **One cursor for every event (`<epoch>:<seq>`):** Payloads are opaque `json.RawMessage` bytes (text deltas, partial tool-call JSON, reasoning chunks, status events). Every SSE frame carries `id: <epoch>:<seq>`, so reconnecting with `Last-Event-ID` or `?after_seq=` resumes at the exact next event with zero duplicate replay.
 - **Pinned active runs:** Everything between `run_started` and its terminal event (`run_finished`, `run_failed`, `run_interrupted`) is exempt from `HistoryTTL` and `MaxHistoryBytes` eviction. Mid-run reloads always replay the full uncommitted run.
@@ -23,6 +23,7 @@ Streaming an AI agent over Server-Sent Events breaks the moment a user hits **F5
 - **Stateful run control plane:** Enforces one active root run per session (`run_policy`: `reject`, atomic `interrupt`, or FIFO `enqueue`), nested sub-runs (`parent_run_id`) that give cross-Pod sub-workers their own lease, terminal event and command target and end bottom-up with their parent in one commit, optional `run_id` fencing against stale workers, and a resumable command stream (`cancel`, `steer`, or custom commands).
 - **Atomic human-in-the-loop approvals & worker leases:** Parallel `approval_requested` gates keyed by `interrupt_id` resolve via atomic CAS (`409 approval_not_pending` on duplicate clicks from another tab). Heartbeating workers hold a lease (`POST /heartbeat`) so they can wait indefinitely for humans while crashed workers are sealed promptly as `worker_lost`.
 - **Production guards out of the box:** Three-tier byte quotas (`MaxEventBytes`, `MaxActiveRunBytes`, `MaxHistoryBytes`), `idempotency_key` retry deduplication, pull-based fan-out (every subscriber reads the shared log by cursor, so a slow client never blocks writers or other subscribers), and automatic idle-run sealing.
+- **Stateless multi-instance mode:** `--redis-url` moves every session into Redis or Valkey (one atomic Lua script per write, sharded Pub/Sub wake-ups), so any instance can serve any session and hand queued runs to each other.
 
 ---
 
@@ -58,7 +59,7 @@ Streaming an AI agent over Server-Sent Events breaks the moment a user hits **F5
 
 ## Quickstart
 
-Requires **Go 1.23+** (standard library only).
+Requires **Go 1.23+**. The optional shared store needs Redis ≥ 7.0 or Valkey ≥ 7.2.
 
 ### 1. Start the server
 
@@ -256,6 +257,10 @@ All errors return JSON `{"error":"...","code":"..."}`:
 | `--max-history-bytes` | `8388608` (8 MiB) | Per-session byte cap for finished-run history |
 | `--max-active-run-bytes` | `16777216` (16 MiB) | Per-session byte cap for the pinned active run and its sub-runs (events + commands) |
 | `--meta-ttl` | `24h` | Drop idle session stream metadata and rotate epoch |
+| `--redis-url` | *(empty)* | Share sessions across instances through Redis or Valkey (`redis://`/`rediss://` URL); empty keeps them in process memory |
+| `--redis-cluster` | `false` | Treat `--redis-url` as a Redis Cluster seed (extra nodes via `?addr=host:port`) |
+
+With `--redis-url`, run every instance with the same retention flags against a server with `maxmemory-policy noeviction`. Sessions spread over 1024 hash-tag buckets (`{bNNNN}`), so each write is one atomic script on one slot and all time-based rules use the Redis server clock. There is no in-memory fallback: if Redis is unreachable, requests fail. `subscriber_count` counts the local instance only.
 
 ---
 
@@ -266,15 +271,23 @@ cmd/seamline/         HTTP/SSE server entrypoint & graceful shutdown
 cmd/simworker/        Reference agent worker (retries, leases, commands, approvals, run policies)
 internal/model/       Wire/domain types & <epoch>:<seq> cursor parser
 internal/hotwindow/   Storage interface & MemoryStorage: per-stream ring buffer of pre-encoded events, change notification, run tree, FIFO run queue, run sealing
+internal/redisstore/  Redis/Valkey Storage: one Lua script per operation, per-bucket wake index, sharded Pub/Sub wake hub
+internal/storagetest/ Storage contract suite shared by both backends (including a randomized two-handle model trial)
 internal/broker/      Stateless broker: request validation, cursor-pulled streams (one loop for replay and live), sweeper
 internal/server/      REST + W3C SSE handler, pooled buffers, CORS & error mapping
-invariants_test.go    Executable architecture checks (go 1.23 stdlib-only, 4-layer imports, lock hierarchy, wire safety)
+invariants_test.go    Executable architecture checks (go 1.23, go-redis only in redisstore, layered imports, lock hierarchy, wire safety)
 ```
 
 Run the full verification gate (`gofmt`, `go vet`, `golangci-lint` with `gocognit <= 15`, `go test -race -count=2 ./...`, and `CGO_ENABLED=0` static builds):
 
 ```bash
 make check
+```
+
+The Redis/Valkey contract runs when `SEAMLINE_TEST_REDIS_URL` is set (add `SEAMLINE_TEST_REDIS_CLUSTER=1` for a cluster seed):
+
+```bash
+SEAMLINE_TEST_REDIS_URL=redis://localhost:6379/0 go test -race ./internal/redisstore/
 ```
 
 Other useful targets: `make run`, `make test`, `make lint`, `make build`, `make help`. See [AGENTS.md](AGENTS.md) for repository agent instructions.
@@ -286,7 +299,7 @@ Other useful targets: `make run`, `make test`, `make lint`, `make build`, `make 
 - **Phase 1 (Done):** Per-session actor broker, atomic catch-up to live handoff, slow-subscriber eviction, idle actor eviction, HTTP/SSE server, `simworker`, `gocognit <= 15` CI gates.
 - **Phase 2a (Done — Pure Event Cursor & Pinned Hot Window):** Payload-opaque `<epoch>:<seq>` cursor, per-session epochs + `MetaTTL`, pinned active-run ring buffer, three-tier byte quotas, `idempotency_key`, `event: cursor_reset`.
 - **Phase 2b (Done — Stateful Agent Control Plane):** `run_policy` (`reject` / `interrupt` / `enqueue`), `run_id` fencing, run-scoped resumable command stream (`cancel` / `steer`), atomic `interrupt_id` approval gates (`waiting_approval`), and worker heartbeat leases (`worker_lost`).
-- **Phase 3 (Planned — Scale-Out):** Pluggable `RedisStorage` backend (Redis Streams + `EXPIRE` + micro-batched pipelines), publisher/subscriber token authentication, and `/metrics` observability.
+- **Phase 3 (In progress — Scale-Out):** Nested sub-runs and the shared Redis/Valkey storage backend (done); multi-instance verification, publisher/subscriber token authentication, and `/metrics` observability (planned).
 
 ---
 
