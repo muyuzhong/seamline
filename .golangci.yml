@@ -48,7 +48,7 @@ linters:
       - comments
       - std-error-handling
     rules:
-      - path: "_test\\.go$"
+      - path: "(_test\\.go$|^internal/storagetest/)"
         linters:
           - gocognit
       - path: "_test\\.go$"

@@ -62,12 +62,13 @@ func TestPackageLayerDependencies(t *testing.T) {
 	// Strict directed acyclic layer graph for production code:
 	// model -> hotwindow -> broker -> server; simworker depends only on model.
 	allowed := map[string][]string{
-		"internal/model":     nil,
-		"internal/hotwindow": {"internal/model"},
-		"internal/broker":    {"internal/model", "internal/hotwindow"},
-		"internal/server":    {"internal/model", "internal/broker"},
-		"cmd/simworker":      {"internal/model"},
-		"cmd/seamline":       {"internal/hotwindow", "internal/broker", "internal/server"},
+		"internal/model":       nil,
+		"internal/hotwindow":   {"internal/model"},
+		"internal/broker":      {"internal/model", "internal/hotwindow"},
+		"internal/server":      {"internal/model", "internal/broker"},
+		"internal/storagetest": {"internal/model", "internal/hotwindow"},
+		"cmd/simworker":        {"internal/model"},
+		"cmd/seamline":         {"internal/hotwindow", "internal/broker", "internal/server"},
 	}
 
 	walkGoFiles(t, func(path string, file *ast.File) {
