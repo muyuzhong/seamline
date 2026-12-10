@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,15 +27,8 @@ func finishReq(runID string) model.PublishRequest {
 }
 
 func queueLen(b *Broker, sid string) int {
-	b.mu.RLock()
-	a := b.actors[sid]
-	b.mu.RUnlock()
-	if a == nil {
-		return 0
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return len(a.queue)
+	snap, _, _ := b.Inspect(context.Background(), sid)
+	return len(snap.Meta.QueuedRunIDs)
 }
 
 func publishAsync(ctx context.Context, b *Broker, sid string, req model.PublishRequest) <-chan outcome {
@@ -263,25 +257,17 @@ func TestEnqueuedCallerThatLeavesFreesItsSlot(t *testing.T) {
 	closing := New(hotwindow.NewMemoryStorage(), Config{})
 	mustPublish(t, closing, sid, startReq("run_a", ""))
 	pending := enqueue(t, ctx, closing, sid, startReq("run_b", model.RunPolicyEnqueue))
-	closing.mu.RLock()
-	a := closing.actors[sid]
-	closing.mu.RUnlock()
-	a.mu.Lock()
-	closed := make(chan error, 1)
-	go func() { closed <- closing.Close() }()
-	<-closing.doneCh
-	if _, err := a.commitLocked(ctx, false, model.Entry{Type: model.TypeRunFinished, RunID: "run_a"}); err != nil {
-		t.Fatalf("run end during shutdown: %v", err)
+	if err := closing.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
-	a.mu.Unlock()
 	if o := awaitOutcome(t, pending); !errors.Is(o.err, ErrBrokerClosed) {
 		t.Fatalf("shutdown must release queued callers with ErrBrokerClosed: %+v", o)
 	}
-	if err := <-closed; err != nil {
-		t.Fatalf("Close: %v", err)
+	if _, err := closing.store.Append(ctx, sid, model.Entry{Type: model.TypeRunFinished, RunID: "run_a"}); err != nil {
+		t.Fatalf("run end after shutdown: %v", err)
 	}
-	if meta, _, _ := closing.store.Stream(ctx, sid); meta.LatestSeq != 2 || meta.ActiveRunStartSeq != 0 {
-		t.Fatalf("no queued run may start once the broker is closing: %+v", meta)
+	if meta, _, _ := closing.store.Stream(ctx, sid); meta.LatestSeq != 2 || meta.ActiveRunStartSeq != 0 || len(meta.QueuedRunIDs) != 0 {
+		t.Fatalf("Close must withdraw its queued runs so none starts after it: %+v", meta)
 	}
 }
 
@@ -311,8 +297,8 @@ func TestEnqueueGuardsQueuedRunIDs(t *testing.T) {
 	if o := awaitOutcome(t, stale); !errors.Is(o.err, ErrActiveRunExists) {
 		t.Fatalf("a retry with the same key must supersede the stale attempt with ErrActiveRunExists: %+v", o)
 	}
-	if n := queueLen(b, sid); n != 2 {
-		t.Fatalf("the retry must take over the slot, queue length %d", n)
+	if got := mustInspect(t, b, sid).QueuedRunIDs; !slices.Equal(got, []string{"run_b", "run_c"}) {
+		t.Fatalf("the retry must take over the original slot: %v", got)
 	}
 	mustPublish(t, b, sid, finishReq("run_a"))
 	if o := awaitOutcome(t, retry); o.err != nil || o.res.Seq != 3 {

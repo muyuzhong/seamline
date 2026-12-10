@@ -37,7 +37,7 @@ func runDomainModelPropertyTrial(t *testing.T, seed uint64) {
 			IdempotencyWindow: time.Minute,
 		}),
 	)
-	b := New(store, Config{IdleSessionTTL: time.Minute, SweepInterval: time.Hour})
+	b := New(store, Config{SweepInterval: time.Hour})
 	closeBroker(t, b)
 	const sid = "model-prop"
 

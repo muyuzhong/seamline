@@ -67,22 +67,26 @@ func TestRunStartedRetryIsDeduplicatedAndStaleRunIsFenced(t *testing.T) {
 	}
 }
 
-func TestLeaseReplacesIdleTimeout(t *testing.T) {
+func TestHeartbeatValidatesAndCapsTheLease(t *testing.T) {
 	ctx := context.Background()
 	idle := 200 * time.Millisecond
-	b := New(hotwindow.NewMemoryStorage(), Config{ActiveRunIdleTimeout: idle, LeaseTTL: time.Hour, SweepInterval: 5 * time.Millisecond})
+	b := New(hotwindow.NewMemoryStorage(), Config{ActiveRunIdleTimeout: idle, LeaseTTL: time.Hour})
 	closeBroker(t, b)
 	const sid = "lease"
 
-	sub, err := subscribe(ctx, b, sid, model.Cursor{})
-	if err != nil {
-		t.Fatalf("Subscribe: %v", err)
-	}
-	defer sub.Close()
 	for _, req := range []model.HeartbeatRequest{{}, {RunID: "run_a", LeaseTTLMs: -1}} {
 		if _, err := b.Heartbeat(ctx, sid, req); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("Heartbeat(%+v): want ErrInvalidInput, got %v", req, err)
 		}
+	}
+	if _, err := b.Heartbeat(ctx, sid, model.HeartbeatRequest{RunID: "run_a"}); !errors.Is(err, ErrNoActiveRun) {
+		t.Fatalf("a heartbeat for an unknown session must find no run, got %v", err)
+	}
+	if _, err := b.Submit(ctx, sid, ev(model.TypeCancel, "")); !errors.Is(err, ErrNoActiveRun) {
+		t.Fatalf("a command for an unknown session must find no run, got %v", err)
+	}
+	if _, ok, _ := b.Inspect(ctx, sid); ok {
+		t.Fatalf("heartbeats and commands must not create a session")
 	}
 	start := ev(model.TypeRunStarted, "")
 	start.RunID = "run_a"
@@ -90,89 +94,22 @@ func TestLeaseReplacesIdleTimeout(t *testing.T) {
 	if lease, err := b.Heartbeat(ctx, sid, model.HeartbeatRequest{RunID: "run_a", LeaseTTLMs: 150}); err != nil || lease.TTLMs != 150 {
 		t.Fatalf("a requested TTL below the cap must be kept: %+v err=%v", lease, err)
 	}
-
-	for until := time.Now().Add(3 * idle); time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
-		lease, err := b.Heartbeat(ctx, sid, model.HeartbeatRequest{RunID: "run_a"})
-		if err != nil || lease.TTLMs != idle.Milliseconds() {
-			t.Fatalf("a heartbeating run must outlive the idle timeout with its TTL capped at it: %+v err=%v", lease, err)
-		}
-	}
-	if got := recvEvent(t, sub); got.Type != model.TypeRunStarted {
-		t.Fatalf("want run_started, got %+v", got)
-	}
-	if sealed := recvEvent(t, sub); sealed.Type != model.TypeRunFailed || sealed.RunID != "run_a" || string(sealed.Payload) != `{"reason":"worker_lost"}` {
-		t.Fatalf("a run whose heartbeats stop must be sealed with worker_lost, got %+v (%s)", sealed, sealed.Payload)
-	}
-	if meta := mustInspect(t, b, sid); meta.State != model.StateFailed || meta.Lease != nil {
-		t.Fatalf("the sealed run must be failed without a lease: %+v", meta)
-	}
-	if _, err := b.Heartbeat(ctx, sid, model.HeartbeatRequest{RunID: "run_a"}); !errors.Is(err, ErrNoActiveRun) {
-		t.Fatalf("the lost worker must be fenced, got %v", err)
+	if lease, err := b.Heartbeat(ctx, sid, model.HeartbeatRequest{RunID: "run_a"}); err != nil || lease.TTLMs != idle.Milliseconds() {
+		t.Fatalf("the default TTL must be capped at the idle timeout: %+v err=%v", lease, err)
 	}
 }
 
-func TestActorWithActiveRunIsNotEvicted(t *testing.T) {
-	b := New(hotwindow.NewMemoryStorage(), Config{IdleSessionTTL: 20 * time.Millisecond, SweepInterval: 5 * time.Millisecond})
-	closeBroker(t, b)
-
-	mustPublish(t, b, "running", ev(model.TypeRunStarted, ""))
-	mustPublish(t, b, "idle", ev("msg", ""))
-	waitFor(t, "idle actor eviction", func() bool { return b.activeActorCount() == 1 })
-	time.Sleep(50 * time.Millisecond)
-	if b.activeActorCount() != 1 {
-		t.Fatalf("the actor of an active run owns its idle timer and must stay")
-	}
-	mustPublish(t, b, "running", ev(model.TypeRunFinished, ""))
-	waitFor(t, "eviction after the run ended", func() bool { return b.activeActorCount() == 0 })
-}
-
-func TestIdleRunIsSealedWithRunFailed(t *testing.T) {
+func TestFreshBrokerSealsARunItNeverSaw(t *testing.T) {
 	ctx := context.Background()
-	b := New(hotwindow.NewMemoryStorage(), Config{ActiveRunIdleTimeout: 80 * time.Millisecond, SweepInterval: 5 * time.Millisecond})
-	closeBroker(t, b)
-	const sid = "seal"
-
-	sub, err := subscribe(ctx, b, sid, model.Cursor{})
-	if err != nil {
-		t.Fatalf("Subscribe: %v", err)
-	}
-	defer sub.Close()
-
-	mustPublish(t, b, sid, ev(model.TypeRunStarted, ""))
-	for i := 0; i < 20; i++ {
-		mustPublish(t, b, sid, ev("assistant_delta", textPayload(".")))
-		time.Sleep(10 * time.Millisecond)
-	}
-	if meta := mustInspect(t, b, sid); meta.State != model.StateRunning || meta.LatestSeq != 21 {
-		t.Fatalf("an active producer must not be sealed: %+v", meta)
-	}
-
-	var sealed model.Event
-	for sealed.Type != model.TypeRunFailed {
-		sealed = recvEvent(t, sub)
-	}
-	if sealed.Seq != 22 || string(sealed.Payload) != `{"reason":"idle_timeout"}` {
-		t.Fatalf("unexpected sealing event: %+v (%s)", sealed, sealed.Payload)
-	}
-	if meta := mustInspect(t, b, sid); meta.State != model.StateFailed || meta.ActiveRunStartSeq != 0 {
-		t.Fatalf("sealed run must be failed: %+v", meta)
-	}
-
-	mustPublish(t, b, sid, ev("note", ""))
-	time.Sleep(200 * time.Millisecond)
-	if meta := mustInspect(t, b, sid); meta.LatestSeq != 23 || meta.State != model.StateFailed {
-		t.Fatalf("an event outside a run must not be sealed: %+v", meta)
-	}
-}
-
-func TestHydratedActiveRunKeepsItsIdleDeadline(t *testing.T) {
-	ctx := context.Background()
-	store := hotwindow.NewMemoryStorage(hotwindow.WithClock(func() time.Time { return time.Now().Add(-time.Hour) }))
+	t0 := time.Now()
+	clock := newTestClock(t0)
+	store := hotwindow.NewMemoryStorage(hotwindow.WithClock(clock.Now))
 	first := New(store, Config{})
 	mustPublish(t, first, "resumed", ev(model.TypeRunStarted, ""))
 	if err := first.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	clock.Set(t0.Add(time.Hour))
 
 	b := New(store, Config{SweepInterval: 5 * time.Millisecond})
 	closeBroker(t, b)
@@ -186,6 +123,6 @@ func TestHydratedActiveRunKeepsItsIdleDeadline(t *testing.T) {
 		t.Fatalf("want the replayed run_started, got %+v", got)
 	}
 	if sealed := recvEvent(t, sub); sealed.Type != model.TypeRunFailed || string(sealed.Payload) != `{"reason":"idle_timeout"}` {
-		t.Fatalf("a run silent for an hour must be sealed on the first sweep after hydration, got %+v", sealed)
+		t.Fatalf("a broker must seal a run silent for an hour even if another broker started it, got %+v", sealed)
 	}
 }

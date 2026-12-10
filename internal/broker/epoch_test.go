@@ -18,7 +18,7 @@ func TestSessionEpochSurvivesHistoryTTLButRotatesAfterMetaTTL(t *testing.T) {
 		hotwindow.WithClock(clock.Now),
 		hotwindow.WithRetention(hotwindow.Retention{HistoryTTL: time.Minute, MetaTTL: time.Hour}),
 	)
-	b := New(store, Config{IdleSessionTTL: 20 * time.Millisecond, SweepInterval: 5 * time.Millisecond})
+	b := New(store, Config{SweepInterval: time.Hour})
 	closeBroker(t, b)
 	const sid = "epochs"
 
@@ -46,8 +46,6 @@ func TestSessionEpochSurvivesHistoryTTLButRotatesAfterMetaTTL(t *testing.T) {
 		t.Fatalf("want live event 3, got %+v", got)
 	}
 	sub.Close()
-
-	waitFor(t, "idle actor eviction", func() bool { return b.activeActorCount() == 0 })
 
 	clock.Set(t0.Add(2 * time.Hour))
 	if err := store.Sweep(ctx); err != nil {
@@ -87,6 +85,11 @@ func TestSubscribedSessionStreamDoesNotExpire(t *testing.T) {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	defer sub.Close()
+	cmds, err := subscribeCommands(ctx, b, "commanding", model.Cursor{})
+	if err != nil {
+		t.Fatalf("SubscribeCommands: %v", err)
+	}
+	defer cmds.Close()
 
 	clock.Set(t0.Add(2 * time.Hour))
 	time.Sleep(50 * time.Millisecond)
@@ -96,6 +99,9 @@ func TestSubscribedSessionStreamDoesNotExpire(t *testing.T) {
 	info, ok, err := store.Stream(ctx, "listening")
 	if err != nil || !ok || info.Epoch != "ep-live" {
 		t.Fatalf("stream of a live subscription must not expire: ok=%v info=%+v err=%v", ok, info, err)
+	}
+	if _, ok, _ := store.Stream(ctx, "commanding"); !ok {
+		t.Fatalf("an open command stream must keep its session too")
 	}
 	if res := mustPublish(t, b, "listening", ev("msg", "")); res.Epoch != "ep-live" {
 		t.Fatalf("publish must reuse the live epoch, got %+v", res)

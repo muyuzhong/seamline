@@ -58,25 +58,3 @@ func TestIdempotencyKey(t *testing.T) {
 		t.Fatalf("expected 4 stored events, got %d", len(events))
 	}
 }
-
-func TestIdempotencySurvivesActorEviction(t *testing.T) {
-	b := New(hotwindow.NewMemoryStorage(), Config{
-		IdleSessionTTL:    15 * time.Millisecond,
-		SweepInterval:     5 * time.Millisecond,
-		IdempotencyWindow: 500 * time.Millisecond,
-	})
-	closeBroker(t, b)
-
-	req := ev("user_message", textPayload("hello"))
-	req.IdempotencyKey = "survive-evict-1"
-	first := mustPublish(t, b, "s-idem", req)
-	waitFor(t, "idle actor eviction", func() bool { return b.activeActorCount() == 0 })
-
-	retry := mustPublish(t, b, "s-idem", req)
-	if !retry.Deduplicated || retry.Seq != first.Seq || retry.Epoch != first.Epoch {
-		t.Fatalf("idempotency key must survive actor eviction via Storage: first=%+v retry=%+v", first, retry)
-	}
-	if meta := mustInspect(t, b, "s-idem"); meta.LatestSeq != 1 {
-		t.Fatalf("deduplicated retry after eviction must not append a second event: %+v", meta)
-	}
-}

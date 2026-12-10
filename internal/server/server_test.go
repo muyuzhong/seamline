@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -566,20 +565,18 @@ func TestApprovalAndHeartbeatEndpoints(t *testing.T) {
 	}
 }
 
-type refusalSignal struct {
-	*hotwindow.MemoryStorage
-	refused chan string
-}
-
-func (s *refusalSignal) Append(ctx context.Context, id string, e model.Entry) (model.PublishResult, model.SessionMeta, error) {
-	res, meta, err := s.MemoryStorage.Append(ctx, id, e)
-	if errors.Is(err, hotwindow.ErrActiveRunExists) {
-		select {
-		case s.refused <- e.RunID:
-		default:
+func waitQueued(t *testing.T, url, runID string) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		var snap model.SessionSnapshot
+		doGetJSON(t, url, http.StatusOK, &snap)
+		if slices.Contains(snap.Meta.QueuedRunIDs, runID) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s never showed up in queued_run_ids: %+v", runID, snap.Meta)
 		}
 	}
-	return res, meta, err
 }
 
 func waitFor[T comparable](t *testing.T, ch <-chan T, want T) {
@@ -636,8 +633,7 @@ func awaitReply(t *testing.T, ch <-chan postReply, status int, dst any) {
 }
 
 func TestRunPoliciesOverHTTPAndEnqueuedClientDisconnect(t *testing.T) {
-	store := &refusalSignal{MemoryStorage: hotwindow.NewMemoryStorage(), refused: make(chan string, 16)}
-	brk := broker.New(store, broker.Config{})
+	brk := broker.New(hotwindow.NewMemoryStorage(), broker.Config{})
 	closed := make(chan string, 16)
 	srv := httptest.NewUnstartedServer(server.NewHandler(brk, server.Config{}))
 	srv.Config.ConnState = func(c net.Conn, s http.ConnState) {
@@ -677,13 +673,13 @@ func TestRunPoliciesOverHTTPAndEnqueuedClientDisconnect(t *testing.T) {
 	if _, err := io.WriteString(conn, "0\r\n\r\n"); err != nil {
 		t.Fatalf("write last chunk: %v", err)
 	}
-	waitFor(t, store.refused, "run_b")
+	waitQueued(t, base, "run_b")
 	_ = conn.Close()
 	waitFor(t, closed, conn.LocalAddr().String())
 
 	enqueueC := `{"type":"run_started","run_id":"run_c","run_policy":"enqueue","idempotency_key":"run_c:1"}`
 	stale := postAsync(base+"/events", enqueueC)
-	waitFor(t, store.refused, "run_c")
+	waitQueued(t, base, "run_c")
 	retry := postAsync(base+"/events", enqueueC)
 	var superseded map[string]string
 	awaitReply(t, stale, http.StatusConflict, &superseded)
@@ -825,8 +821,8 @@ type canceledErrStore struct {
 	*hotwindow.MemoryStorage
 }
 
-func (s *canceledErrStore) Append(_ context.Context, _ string, _ model.Entry) (model.PublishResult, model.SessionMeta, error) {
-	return model.PublishResult{}, model.SessionMeta{}, fmt.Errorf("upstream aborted: %w", context.Canceled)
+func (s *canceledErrStore) Append(_ context.Context, _ string, _ model.Entry) (model.PublishResult, error) {
+	return model.PublishResult{}, fmt.Errorf("upstream aborted: %w", context.Canceled)
 }
 
 func TestWrappedContextCanceledWritesErrorStatus(t *testing.T) {

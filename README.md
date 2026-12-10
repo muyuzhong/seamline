@@ -29,7 +29,7 @@ Streaming an AI agent over Server-Sent Events breaks the moment a user hits **F5
 ## Architecture
 
 ```text
-  AI Worker / Agent                 Seamline (per-session actor + hot window)                   Browser / Mobile / SDK
+  AI Worker / Agent                 Seamline (stateless broker + hot window)                    Browser / Mobile / SDK
  ┌────────────────────┐           ┌────────────────────────────────────────────────┐          ┌──────────────────────────────┐
  │ POST /events       │           │ seq 1  user_message           history          │          │ EventSource / any SSE client │
  │  run_started       ├──────────►│ seq 2  run_started   ◄── active_run_start_seq  ├─────────►│ id: 9f8e7d6c5b4a:57          │
@@ -141,6 +141,8 @@ go run ./cmd/simworker --session demo-2 --run-id run_c --run-policy interrupt  #
 
 A preempted worker receives `409 run_mismatch` on its next publish or heartbeat and stops without emitting a terminal event.
 
+Waiting `enqueue` calls are listed in order in `queued_run_ids` of `GET /v1/sessions/{id}`; a caller that disconnects leaves the queue.
+
 </details>
 
 <details>
@@ -229,7 +231,6 @@ All errors return JSON `{"error":"...","code":"..."}`:
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--addr` | `:8080` | HTTP listen address |
-| `--idle-ttl` | `30m` | Evict idle in-memory session actors after this duration |
 | `--keepalive` | `15s` | SSE `: keepalive` comment interval |
 | `--max-event-bytes` | `262144` (256 KiB) | Maximum payload bytes per published event |
 | `--run-idle-timeout` | `2m` | Seal unleased silent active runs with `idle_timeout` |
@@ -247,8 +248,8 @@ All errors return JSON `{"error":"...","code":"..."}`:
 cmd/seamline/         HTTP/SSE server entrypoint & graceful shutdown
 cmd/simworker/        Reference agent worker (retries, leases, commands, approvals, run policies)
 internal/model/       Wire/domain types & <epoch>:<seq> cursor parser
-internal/hotwindow/   Storage interface & per-stream ring buffer of pre-encoded events with change notification
-internal/broker/      Per-session actors, cursor-pulled streams (one loop for replay and live), FIFO queue, sweeper
+internal/hotwindow/   Storage interface & MemoryStorage: per-stream ring buffer of pre-encoded events, change notification, FIFO run queue, run sealing
+internal/broker/      Stateless broker: request validation, cursor-pulled streams (one loop for replay and live), sweeper
 internal/server/      REST + W3C SSE handler, pooled buffers, CORS & error mapping
 invariants_test.go    Executable architecture checks (go 1.23 stdlib-only, 4-layer imports, lock hierarchy, wire safety)
 ```

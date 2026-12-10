@@ -266,45 +266,6 @@ func TestStreamBehindRetainedHistoryEndsWithInsufficientState(t *testing.T) {
 	}
 }
 
-func TestIdleSessionEvictionAndTransparentReload(t *testing.T) {
-	ctx := context.Background()
-	b := New(hotwindow.NewMemoryStorage(), Config{IdleSessionTTL: 25 * time.Millisecond, SweepInterval: 8 * time.Millisecond})
-	closeBroker(t, b)
-
-	mustPublish(t, b, "idle", ev("msg", textPayload("first")))
-	mustPublish(t, b, "idle", ev("msg", textPayload("second")))
-	busy, err := subscribe(ctx, b, "busy", model.Cursor{})
-	if err != nil {
-		t.Fatalf("Subscribe busy: %v", err)
-	}
-	defer busy.Close()
-
-	waitFor(t, "idle actor eviction", func() bool { return b.activeActorCount() == 1 })
-
-	sessions, err := b.ListSessions(ctx)
-	if err != nil || len(sessions) != 2 {
-		t.Fatalf("evicted sessions must still be listed: %+v err=%v", sessions, err)
-	}
-	if meta := mustInspect(t, b, "idle"); meta.LatestSeq != 2 || meta.State != model.StateIdle {
-		t.Fatalf("Inspect after eviction: %+v", meta)
-	}
-	if res := mustPublish(t, b, "idle", ev("msg", textPayload("third"))); res.Seq != 3 {
-		t.Fatalf("seq must continue after reload: %+v", res)
-	}
-	sub, err := subscribe(ctx, b, "idle", model.Cursor{})
-	if err != nil {
-		t.Fatalf("Subscribe: %v", err)
-	}
-	defer sub.Close()
-	var got []string
-	for len(got) < 3 {
-		got = append(got, payloadText(t, recvEvent(t, sub)))
-	}
-	if strings.Join(got, ",") != "first,second,third" {
-		t.Fatalf("replay after reload: %v", got)
-	}
-}
-
 func TestCreateSessionInspectAndClose(t *testing.T) {
 	ctx := context.Background()
 	b := New(hotwindow.NewMemoryStorage(), Config{SweepInterval: 20 * time.Millisecond})
@@ -376,10 +337,9 @@ func TestSlowStorageOnSessionADoesNotBlockOtherSessions(t *testing.T) {
 		enteredAppend: make(chan struct{}, 1),
 		releaseAppend: make(chan struct{}),
 	}
-	b := New(st, Config{IdleSessionTTL: 15 * time.Millisecond, SweepInterval: 5 * time.Millisecond})
+	b := New(st, Config{})
 	closeBroker(t, b)
 
-	mustPublish(t, b, "idle-C", ev("msg", ""))
 	slowDone := make(chan error, 1)
 	go func() {
 		_, err := b.Publish(ctx, "slow-A", ev("msg", ""))
@@ -433,17 +393,7 @@ func TestSlowStorageOnSessionADoesNotBlockOtherSessions(t *testing.T) {
 		t.Fatalf("fast-B was blocked by slow-A's storage I/O")
 	}
 
-	evicted := false
-	for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		if b.activeActorCount() == 1 {
-			evicted = true
-			break
-		}
-	}
 	close(st.releaseAppend)
-	if !evicted {
-		t.Fatalf("sweeper must evict idle-C and fast-B while slow-A is blocked; active=%d", b.activeActorCount())
-	}
 	if err := <-slowDone; err != nil {
 		t.Fatalf("slow-A Publish: %v", err)
 	}
@@ -453,25 +403,6 @@ func TestSlowStorageOnSessionADoesNotBlockOtherSessions(t *testing.T) {
 	}
 }
 
-func TestCommandSubscriberPreventsIdleEviction(t *testing.T) {
-	ctx := context.Background()
-	b := New(hotwindow.NewMemoryStorage(), Config{IdleSessionTTL: 20 * time.Millisecond, SweepInterval: 5 * time.Millisecond})
-	closeBroker(t, b)
-
-	cmdSub, err := subscribeCommands(ctx, b, "cmd-only", model.Cursor{})
-	if err != nil {
-		t.Fatalf("SubscribeCommands: %v", err)
-	}
-	mustPublish(t, b, "idle", ev("msg", ""))
-	waitFor(t, "idle actor evicted while command subscriber stays", func() bool { return b.activeActorCount() == 1 })
-	time.Sleep(50 * time.Millisecond)
-	if b.activeActorCount() != 1 {
-		t.Fatalf("actor with command subscriber must not be evicted")
-	}
-	cmdSub.Close()
-	waitFor(t, "actor evicted after command subscriber leaves", func() bool { return b.activeActorCount() == 0 })
-}
-
 func TestStorageIsAuthoritativeForReads(t *testing.T) {
 	ctx := context.Background()
 	store := hotwindow.NewMemoryStorage()
@@ -479,7 +410,7 @@ func TestStorageIsAuthoritativeForReads(t *testing.T) {
 	closeBroker(t, b)
 
 	mustPublish(t, b, "auth", ev("msg", ""))
-	if _, _, err := store.Append(ctx, "auth", model.Entry{Type: "external"}); err != nil {
+	if _, err := store.Append(ctx, "auth", model.Entry{Type: "external"}); err != nil {
 		t.Fatalf("direct store.Append: %v", err)
 	}
 	if meta := mustInspect(t, b, "auth"); meta.LatestSeq != 2 {

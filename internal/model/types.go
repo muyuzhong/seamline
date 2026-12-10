@@ -147,6 +147,7 @@ type (
 		ActiveRunStartSeq   uint64       `json:"active_run_start_seq"`
 		ActiveRunID         string       `json:"active_run_id,omitempty"`
 		PendingInterruptIDs []string     `json:"pending_interrupt_ids,omitempty"`
+		QueuedRunIDs        []string     `json:"queued_run_ids,omitempty"`
 		Lease               *Lease       `json:"lease,omitempty"`
 		CommandEarliestSeq  uint64       `json:"command_earliest_seq"`
 		CommandLatestSeq    uint64       `json:"command_latest_seq"`
