@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -104,6 +105,73 @@ func TestReadersWakeWhenTheSubscriptionDrops(t *testing.T) {
 		t.Fatalf("Append: %v", err)
 	}
 	woken(wake, "a write after re-subscribing")
+}
+
+func TestEpochRotatesWhenThePrimaryChanges(t *testing.T) {
+	s := backend(t)(storagetest.Options{})
+	ctx, id := context.Background(), "promoted"
+	if _, err := s.EnsureStream(ctx, id); err != nil {
+		t.Fatalf("EnsureStream: %v", err)
+	}
+	before, err := s.Append(ctx, id, model.Entry{Type: "msg"})
+	if err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	promote := func() {
+		t.Helper()
+		// what a promoted replica sees: the session was last written under another replication ID
+		if err := s.c.HSet(ctx, s.bucket(crc32.ChecksumIEEE([]byte(id))%buckets)+"s:"+id+":m", "rp", "earlier-primary").Err(); err != nil {
+			t.Fatalf("HSET: %v", err)
+		}
+	}
+	promote()
+	after, err := s.Append(ctx, id, model.Entry{Type: "msg"})
+	if err != nil || after.Epoch == before.Epoch || after.Seq != 2 {
+		t.Fatalf("the first write on a new primary must rotate the epoch and keep the log: before=%+v after=%+v err=%v", before, after, err)
+	}
+	if again, err := s.Append(ctx, id, model.Entry{Type: "msg"}); err != nil || again.Epoch != after.Epoch {
+		t.Fatalf("the epoch must stay put while the primary does: %+v err=%v", again, err)
+	}
+	promote()
+	m, err := s.EnsureStream(ctx, id)
+	if err != nil || m.Epoch == after.Epoch || m.LatestSeq != 3 {
+		t.Fatalf("a reconnect on a new primary must see a rotated epoch over the same log: %+v err=%v", m, err)
+	}
+	if w, evs, _, err := s.Read(ctx, id, false, 0, 10, nil); err != nil || w.Epoch != m.Epoch || len(evs) != 3 {
+		t.Fatalf("Read after rotation: %+v events=%d err=%v", w, len(evs), err)
+	}
+}
+
+func TestConcurrentReadersOwnTheirResults(t *testing.T) {
+	s := backend(t)(storagetest.Options{})
+	ctx, id := context.Background(), "coalesce"
+	if _, err := s.EnsureStream(ctx, id); err != nil {
+		t.Fatalf("EnsureStream: %v", err)
+	}
+	for range 3 {
+		if _, err := s.Append(ctx, id, model.Entry{Type: "msg"}); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+	}
+	got := make([][]model.RawEvent, 64)
+	var wg sync.WaitGroup
+	for i := range got {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, evs, _, err := s.Read(ctx, id, false, 0, 10, make([]model.RawEvent, 0, 4))
+			if err == nil && len(evs) > 0 {
+				evs[0].Seq = uint64(100 + i)
+			}
+			got[i] = evs
+		}()
+	}
+	wg.Wait()
+	for i, evs := range got {
+		if len(evs) != 3 || evs[0].Seq != uint64(100+i) || evs[1].Seq != 2 || evs[2].Seq != 3 {
+			t.Fatalf("reader %d got %+v, want its own copy of seqs 1..3", i, evs)
+		}
+	}
 }
 
 func TestHandOffResultsDoNotOutliveTheirWaiter(t *testing.T) {

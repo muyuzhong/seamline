@@ -262,11 +262,11 @@ data: {"error":"insufficient_state"}
 
 启用 `--redis-url` 时，所有实例须使用相同的保留参数，服务端须配置 `maxmemory-policy noeviction`。会话按 1024 个 hash tag 桶（`{bNNNN}`）分布，每次写入都是单 slot 上的一段原子脚本，所有时间规则统一使用 Redis 服务端时钟。不提供内存降级：Redis 不可用时请求直接报错。`subscriber_count` 只统计本实例。
 
-运维限制（Valkey 9.2 上由 `internal/e2e` 实验实测）：
+运维限制（Valkey 9.2 上由 `internal/e2e` 实验实测；Lua 脚本同样可在 Redis 7.4 上运行）：
 
-- **异步复制：** 主节点崩溃时，它已确认但尚未复制的写入会丢失，晋升的副本会在同一 epoch 内重新分配这些 seq。客户端如果在新写入越过其游标之后才续传，不会察觉；这段时间内已处理的审批也可能被再次处理。
-- **故障恢复：** 主节点崩溃后，其 slot 上的会话会一直报错，直到 go-redis 刷新 slot 映射，而它最多每 10 秒才刷新一次（实测中位数约为强杀后 9.6 秒，而晋升本身约 1.7 秒）。计划内的 `CLUSTER FAILOVER` 1 秒内恢复。
-- **Redis 开销：** 每个在线订阅者每个事件要执行一次读脚本（约 25 µs）；每个实例每秒执行 1024 次 tick 脚本（空闲时约占 Redis 单核的 1.3%）。
+- **异步复制：** 主节点崩溃时，它已确认但尚未复制的写入会丢失。新主节点上的第一次写入或重连会轮换会话 epoch（只要 `master_replid` 变化就轮换，计划内切换也一样），客户端会收到显式 `cursor_reset` 并重放幸存的窗口，不会静默跳过被复用的 seq：30 轮崩溃实验中静默分叉为零。丢失窗口内已处理的审批仍可能被再次处理。
+- **故障恢复：** 主节点崩溃后，第一次网络错误就会让 go-redis 刷新 slot 映射，受影响 slot 上的会话在晋升后约 2 秒恢复服务（实测中位数为强杀后 3.9 秒，晋升本身约 1.8 秒）。计划内的 `CLUSTER FAILOVER` 约 1.4 秒恢复。
+- **Redis 开销：** 同一实例上订阅同一会话的在线读者，每个事件共用一次读脚本（约 25 µs），读开销随实例数而非订阅者数增长。每个实例每秒执行 1024 次 tick 脚本（空闲时约占 Redis 单核的 1.3%）。
 
 ---
 
@@ -306,7 +306,7 @@ SEAMLINE_TEST_REDIS_URL=redis://localhost:6379/0 go test -race ./internal/rediss
 - **Phase 1（已完成）：** 每会话 Actor 代理、原子追赶切换实时流、慢消费者踢除、空闲 Actor 驱逐、HTTP/SSE 服务、`simworker`、`gocognit <= 15` CI 门禁。
 - **Phase 2a（已完成 · 纯事件游标与热窗口）：** 载荷透明 `<epoch>:<seq>` 游标、每会话独立 `epoch` + `MetaTTL`、活跃轮锁定环形缓冲、三层硬字节配额、`idempotency_key`、`event: cursor_reset`。
 - **Phase 2b（已完成 · 有状态控制面）：** `run_policy`（`reject` / `interrupt` / `enqueue`）、`run_id` 栅栏、按轮限定的可续传命令流（`cancel` / `steer`）、`interrupt_id` 原子审批门禁（`waiting_approval`）与 Worker 心跳租约（`worker_lost`）。
-- **Phase 3（进行中 · 水平扩展）：** 多层子 Run 与 Redis/Valkey 共享存储后端（已完成）；多实例验证、发布/订阅分离鉴权令牌与 `/metrics` 可观测指标（规划中）。
+- **Phase 3（进行中 · 水平扩展）：** 多层子 Run、Redis/Valkey 共享存储后端与多实例容灾验证（已完成）；发布/订阅分离鉴权令牌与 `/metrics` 可观测指标（规划中）。
 
 ---
 

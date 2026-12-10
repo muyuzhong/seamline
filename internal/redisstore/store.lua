@@ -9,7 +9,19 @@ local X, INF = 9, 1e15
 local TERMINAL = {run_finished = 'completed', run_failed = 'failed', run_interrupted = 'interrupted'}
 local NUMS = {'et', 'eb', 'ct', 'cb', 'rb', 'ls', 'le', 'la', 'ca', 'ua', 'ta', 'sb', 'hx'}
 local K = B .. 's:' .. sid .. ':'
-local M, S, Q, flags
+local M, S, Q, flags, live
+
+local function fence()
+  live = live or string.match(redis.call('INFO', 'replication'), 'master_replid:(%x+)')
+  if M.rp == live then return end
+  if M.rp then
+    -- a new primary may have lost acknowledged writes: a new epoch turns silent seq reuse into an explicit reset
+    M.ep = string.sub(redis.sha1hex(M.ep .. live), 1, 12)
+    redis.call('SPUBLISH', B .. 'w:' .. sid, 'ecq')
+  end
+  M.rp = live
+  redis.call('HSET', K .. 'm', 'rp', live, 'ep', M.ep)
+end
 
 local function load(id)
   sid, K = id, B .. 's:' .. id .. ':'
@@ -19,6 +31,7 @@ local function load(id)
   for i = 1, #raw, 2 do M[raw[i]] = raw[i + 1] end
   for _, f in ipairs(NUMS) do M[f] = tonumber(M[f]) end
   S, Q, flags = cjson.decode(M.runs), cjson.decode(M.queue), ''
+  fence()
   return true
 end
 

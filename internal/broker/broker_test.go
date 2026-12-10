@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -269,6 +270,42 @@ func TestStreamBehindRetainedHistoryEndsWithInsufficientState(t *testing.T) {
 	}
 	if d, ok := sub.next(ctx); ok || !errors.Is(sub.err, ErrInsufficientState) {
 		t.Fatalf("a cursor behind the retained history must end the stream: got %+v err=%v", d, sub.err)
+	}
+}
+
+type rolledBack struct {
+	hotwindow.Storage
+	lost atomic.Uint64
+}
+
+func (r *rolledBack) Read(ctx context.Context, id string, commands bool, after uint64, limit int, dst []model.RawEvent) (model.Window, []model.RawEvent, <-chan struct{}, error) {
+	w, evs, wake, err := r.Storage.Read(ctx, id, commands, after, limit, dst)
+	w.LatestSeq -= r.lost.Load()
+	return w, evs, wake, err
+}
+
+func TestStreamAheadOfARolledBackLogEndsWithInsufficientState(t *testing.T) {
+	store := &rolledBack{Storage: hotwindow.NewMemoryStorage()}
+	b := New(store, Config{})
+	closeBroker(t, b)
+
+	sub, err := subscribe(context.Background(), b, "rollback", model.Cursor{})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Close()
+	for want := uint64(1); want <= 3; want++ {
+		mustPublish(t, b, "rollback", ev("msg", textPayload("x")))
+		if got := recvEvent(t, sub); got.Seq != want {
+			t.Fatalf("got seq %d, want %d", got.Seq, want)
+		}
+	}
+	store.lost.Store(2)
+	mustPublish(t, b, "rollback", ev("msg", textPayload("x")))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if d, ok := sub.next(ctx); ok || !errors.Is(sub.err, ErrInsufficientState) {
+		t.Fatalf("a cursor ahead of a rolled-back log must end the stream: got %+v err=%v", d, sub.err)
 	}
 }
 
