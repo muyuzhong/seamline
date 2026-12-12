@@ -1,6 +1,6 @@
 # Seamline
 
-**纯 Go 实现的可恢复 AI 流式代理——单调事件游标、活跃轮锁定、标准 SSE 与有状态 Agent 控制面（单二进制，可选 Redis/Valkey 共享存储）。**
+**Seamline 是一个面向长时间运行的 AI 任务的实时事件代理，提供可恢复的事件流、运行状态协调与双向交互能力，使任务执行独立于客户端连接。**
 
 [English](README.md) | 简体中文
 
@@ -13,11 +13,13 @@
 
 ## 为什么需要 Seamline？
 
-用 Server-Sent Events（SSE）向前端流式推送 AI Agent 输出时，只要用户按下 **F5**、切换网络或打开第二个标签页，正在生成的半截内容就会丢失——因为业务主数据库通常只在一轮任务彻底结束后才落库。
+如果应用只在一轮任务结束后才把结果写入主库，用户中途刷新页面或切换设备时，如何找回已经生成的内容，继续查看进度并介入任务？
 
-**Seamline** 是一个单二进制运行的短期热恢复窗口与 Agent 控制面，架设在后台 AI Worker 与客户端之间；会话默认保存在进程内存中，无状态多 Pod 部署时改存 Redis/Valkey：
+后台 Worker 可以在用户离开后继续执行。Seamline 短期保留执行期间的事件，用户回来后可以通过标准 SSE 补看进度、接收实时更新，并向 Worker 发送命令。
 
-- **全链路统一游标（`<epoch>:<seq>`）：** 所有事件载荷均为透明的 `json.RawMessage`（文本增量、并行工具调用的半截 JSON 参数碎片、思考过程、状态事件等）。每帧业务 SSE 都携带 `id: <epoch>:<seq>`，客户端通过 `Last-Event-ID` 或 `?after_seq=` 重连即可从下一条精确续传，零重传、零遗漏。
+Seamline 采用纯 Go 实现，以单个二进制文件运行。会话默认保存在进程内存中，多实例部署可通过 Redis/Valkey 共享会话。
+
+- **全链路统一游标（`<epoch>:<seq>`）：** 所有事件载荷均为透明的 `json.RawMessage`（文本增量、并行工具调用的半截 JSON 参数碎片、思考过程、状态事件等）。每帧业务 SSE 都携带 `id: <epoch>:<seq>`，客户端通过 `Last-Event-ID` 或 `?after_seq=` 重连。游标仍然有效时，从下一条事件开始续传。
 - **活跃轮防截断锁定：** 从 `run_started` 到终态事件（`run_finished` / `run_failed` / `run_interrupted`）之间的全部事件免疫 `HistoryTTL` 与 `MaxHistoryBytes` 淘汰，中途刷新总能完整补发尚未落入主库的当前轮。
 - **显式断层协议（`cursor_reset`）：** 当游标来自旧纪元、已滑出热窗口或超前于服务端时，首帧显式下发 `event: cursor_reset`，并在同一条连接上紧接着补发保留窗口与实时流，绝不静默丢帧。
 - **有状态会话控制面：** 同一会话同时只允许一个根轮运行，通过 `run_policy` 支持 `reject`（默认拒绝）、`interrupt`（单次原子提交顶替当前轮）与 `enqueue`（FIFO 排队并在当前轮结束后无缝接棒）；根轮下可挂多层子 Run（`parent_run_id`），让跨 Pod 的并行子 Worker 各自持有租约、终态与命令目标，父轮结束时在同一次提交里自底向上级联收尾；配合可选 `run_id` 栅栏拦截过期 Worker，并提供可续传的反向命令流（`cancel` / `steer` 或自定义命令）。
@@ -100,7 +102,7 @@ curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands \
   -H 'Content-Type: application/json' -d '{"type":"cancel","payload":{"reason":"user"}}'
 ```
 
-`steer` 会在下一小段边界以 `user_message` 注入同一轮继续生成；`cancel` 会立即中断 Worker 并提交 `run_interrupted {"reason":"cancelled"}`。
+Seamline 将命令投递给目标 Worker。示例中的 `simworker` 收到 `steer` 后，在下一小段开始时插入 `user_message` 并继续生成。收到 `cancel` 后，它会停止生成并提交 `run_interrupted {"reason":"cancelled"}`。
 
 </details>
 
@@ -140,7 +142,7 @@ go run ./cmd/simworker --session demo-2 --run-id run_b --run-policy enqueue    #
 go run ./cmd/simworker --session demo-2 --run-id run_c --run-policy interrupt  # 原子顶替 run_a（reason: preempted）
 ```
 
-被顶替的旧 Worker 在下一次发布或心跳时会收到 `409 run_mismatch` 并安静退出，不会再写入终态事件污染新轮。
+被顶替的 `simworker` 在下一次发布或心跳时会收到 `409 run_mismatch`，随后退出，不再发布终态事件。
 
 排队中的 `enqueue` 调用按顺序列在 `GET /v1/sessions/{id}` 的 `queued_run_ids` 里；调用方断开连接即退出队列。
 
@@ -302,6 +304,18 @@ SEAMLINE_TEST_REDIS_URL=redis://localhost:6379/0 go test -race ./internal/rediss
 ---
 
 ## 演进路线图
+
+### 长期目标与职责边界
+
+无论使用哪种编程语言、模型或 Agent 框架，开发者都能通过 HTTP 和 SSE 完成三个步骤。
+
+1. **开始任务**。Worker 在目标会话中发布 `run_started`，用 `run_id` 标识本轮任务。
+2. **报告进度并接收干预**。Worker 持续发布业务事件，按需续租并监听命令流。客户端可以从上次的游标继续订阅，发送取消请求、调整指令或审批结果。
+3. **报告结果**。Worker 发布 `run_finished`、`run_failed` 或 `run_interrupted`。应用可将最终游标与业务结果一同保存，供后续加载历史时使用。
+
+Seamline 负责事件排序、短期保留、断线补发、多端分发和同一会话内的运行协调。Worker 决定如何执行任务、响应命令以及在故障后恢复执行。业务应用负责长期保存历史记录。
+
+### 阶段进展
 
 - **Phase 1（已完成）：** 每会话 Actor 代理、原子追赶切换实时流、慢消费者踢除、空闲 Actor 驱逐、HTTP/SSE 服务、`simworker`、`gocognit <= 15` CI 门禁。
 - **Phase 2a（已完成 · 纯事件游标与热窗口）：** 载荷透明 `<epoch>:<seq>` 游标、每会话独立 `epoch` + `MetaTTL`、活跃轮锁定环形缓冲、三层硬字节配额、`idempotency_key`、`event: cursor_reset`。

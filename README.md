@@ -1,6 +1,6 @@
 # Seamline
 
-**Resumable AI Stream Broker in Pure Go — monotonic event cursors, pinned active runs, and a stateful worker control plane over plain SSE.**
+**Seamline is a real-time event broker for long-running AI tasks. It provides resumable event streams, run coordination, and two-way interaction so tasks can run independently of client connections.**
 
 English | [简体中文](README.zh-CN.md)
 
@@ -13,11 +13,13 @@ English | [简体中文](README.zh-CN.md)
 
 ## Why Seamline?
 
-Streaming an AI agent over Server-Sent Events breaks the moment a user hits **F5**, switches networks, or opens a second tab: the in-flight response vanishes because your primary database only persists a turn after it completes.
+If your application only saves results when a run finishes, how can users refresh the page or switch devices mid-run, catch up on what they missed, and still steer the task?
 
-**Seamline** is a single-binary hot recovery window and control plane that sits between AI workers and clients, keeping sessions in process memory or, for stateless multi-Pod deployments, in Redis/Valkey:
+A background worker can keep running while the user is away. Seamline retains recent events so returning users can replay progress over standard SSE, follow live updates, and send commands to the worker.
 
-- **One cursor for every event (`<epoch>:<seq>`):** Payloads are opaque `json.RawMessage` bytes (text deltas, partial tool-call JSON, reasoning chunks, status events). Every SSE frame carries `id: <epoch>:<seq>`, so reconnecting with `Last-Event-ID` or `?after_seq=` resumes at the exact next event with zero duplicate replay.
+Seamline is written in pure Go and ships as a single binary. Sessions live in process memory by default. Multiple instances can share sessions through Redis or Valkey.
+
+- **One cursor for every event (`<epoch>:<seq>`):** Payloads are opaque `json.RawMessage` bytes (text deltas, partial tool-call JSON, reasoning chunks, status events). Every application event carries `id: <epoch>:<seq>`. Clients reconnect with `Last-Event-ID` or `?after_seq=`. If the cursor is still valid, delivery resumes at the next event.
 - **Pinned active runs:** Everything between `run_started` and its terminal event (`run_finished`, `run_failed`, `run_interrupted`) is exempt from `HistoryTTL` and `MaxHistoryBytes` eviction. Mid-run reloads always replay the full uncommitted run.
 - **Explicit gap protocol (`cursor_reset`):** Cursors from a previous epoch, evicted history, or beyond the stream head receive an explicit `event: cursor_reset` first frame, followed by the retained window and live stream on the same connection — never silent data loss.
 - **Stateful run control plane:** Enforces one active root run per session (`run_policy`: `reject`, atomic `interrupt`, or FIFO `enqueue`), nested sub-runs (`parent_run_id`) that give cross-Pod sub-workers their own lease, terminal event and command target and end bottom-up with their parent in one commit, optional `run_id` fencing against stale workers, and a resumable command stream (`cancel`, `steer`, or custom commands).
@@ -100,7 +102,7 @@ curl -s -X POST http://localhost:8080/v1/sessions/demo-1/commands \
   -H 'Content-Type: application/json' -d '{"type":"cancel","payload":{"reason":"user"}}'
 ```
 
-`steer` injects a `user_message` at the next round boundary; `cancel` stops the worker and commits `run_interrupted {"reason":"cancelled"}`.
+Seamline delivers commands to the target worker. In this example, `simworker` handles `steer` by inserting a `user_message` at the next round boundary. On `cancel`, it stops generating and publishes `run_interrupted {"reason":"cancelled"}`.
 
 </details>
 
@@ -140,7 +142,7 @@ go run ./cmd/simworker --session demo-2 --run-id run_b --run-policy enqueue    #
 go run ./cmd/simworker --session demo-2 --run-id run_c --run-policy interrupt  # atomically preempts run_a (reason: preempted)
 ```
 
-A preempted worker receives `409 run_mismatch` on its next publish or heartbeat and stops without emitting a terminal event.
+A preempted `simworker` receives `409 run_mismatch` on its next publish or heartbeat and stops without emitting a terminal event.
 
 Waiting `enqueue` calls are listed in order in `queued_run_ids` of `GET /v1/sessions/{id}`; a caller that disconnects leaves the queue.
 
@@ -302,6 +304,18 @@ Other useful targets: `make run`, `make test`, `make lint`, `make build`, `make 
 ---
 
 ## Roadmap
+
+### Long-term goal and scope
+
+Developers should be able to integrate any language, model, or agent framework in three steps over HTTP and SSE.
+
+1. **Start a run.** The worker publishes `run_started` in the target session and identifies the run with a `run_id`.
+2. **Report progress and receive input.** The worker publishes application events, renews its lease as needed, and listens for commands. Clients can resume from their last cursor and send cancellation requests, steering instructions, or approval decisions.
+3. **Report the outcome.** The worker publishes `run_finished`, `run_failed`, or `run_interrupted`. The application can store the final cursor alongside the result for the next time it loads the session history.
+
+Seamline orders events, retains them for short-term replay, delivers them to multiple clients, and coordinates runs within a session. Workers decide how to execute tasks, respond to commands, and resume execution after a failure. The application owns long-term history.
+
+### Milestones
 
 - **Phase 1 (Done):** Per-session actor broker, atomic catch-up to live handoff, slow-subscriber eviction, idle actor eviction, HTTP/SSE server, `simworker`, `gocognit <= 15` CI gates.
 - **Phase 2a (Done — Pure Event Cursor & Pinned Hot Window):** Payload-opaque `<epoch>:<seq>` cursor, per-session epochs + `MetaTTL`, pinned active-run ring buffer, three-tier byte quotas, `idempotency_key`, `event: cursor_reset`.
