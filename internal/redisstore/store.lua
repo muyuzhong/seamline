@@ -1,14 +1,58 @@
 local B, op, sid = KEYS[1], ARGV[1], ARGV[2]
+local X, INF = 9, 1e15
+local K = B .. 's:' .. sid .. ':'
+
+local function first(key, top)
+  -- IDs are consecutive and trimming only removes a prefix.
+  return top - redis.call('XLEN', key) + 1
+end
+
+if op == 'read' then
+  local v = redis.call('HMGET', K .. 'm', 'ep', 'et', 'ct', 'rs')
+  if not v[1] then return {'not_found'} end
+  local log = ARGV[X] == '1' and 'c' or 'e'
+  local top, after, limit = tonumber(log == 'c' and v[3] or v[2]), tonumber(ARGV[X + 1]), tonumber(ARGV[X + 2])
+  local out = {}
+  if limit > 0 and after < top then
+    out = redis.call('XRANGE', K .. log, (after + 1) .. '-0', '+', 'COUNT', limit)
+  end
+  return {'ok', v[1], first(K .. log, top), top, tonumber(v[4]), out}
+end
+
 local now = tonumber(ARGV[3])
 if not now then
   local t = redis.call('TIME')
   now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 end
+
+-- Most bucket ticks have no work. Check the due set before building the run handlers.
+local due
+if op == 'tick' then
+  due = redis.call('ZRANGEBYSCORE', B .. 'wake', '-inf', now, 'LIMIT', 0, 256)
+  if #due == 0 then return {'ok', 0} end
+end
+
 local HTTL, MAXH, MAXR, MTTL, IWIN = tonumber(ARGV[4]), tonumber(ARGV[5]), tonumber(ARGV[6]), tonumber(ARGV[7]), tonumber(ARGV[8])
-local X, INF = 9, 1e15
+
+local function score(sb, hx, ta)
+  local ix = redis.call('ZRANGE', K .. 'ix', 0, 0, 'WITHSCORES')
+  redis.call('ZADD', B .. 'wake', math.min(sb, hx, ta + MTTL, ix[2] and tonumber(ix[2]) or INF), sid)
+end
+
+local function touch()
+  local v = redis.call('HMGET', K .. 'm', 'sb', 'hx')
+  if not v[1] then return false end
+  redis.call('HSET', K .. 'm', 'ta', now)
+  score(tonumber(v[1]), tonumber(v[2]), now)
+  return true
+end
+
+if op == 'touch' then
+  return {touch() and 'ok' or 'not_found'}
+end
+
 local TERMINAL = {run_finished = 'completed', run_failed = 'failed', run_interrupted = 'interrupted'}
 local NUMS = {'et', 'eb', 'ct', 'cb', 'rb', 'ls', 'le', 'la', 'ca', 'ua', 'ta', 'sb', 'hx'}
-local K = B .. 's:' .. sid .. ':'
 local M, S, Q, flags, live
 
 local function fence()
@@ -36,11 +80,6 @@ local function load(id)
 end
 
 local function seqOf(id) return tonumber(string.match(id, '^%d+')) end
-
-local function first(key, top)
-  -- IDs are consecutive and trimming only removes a prefix.
-  return top - redis.call('XLEN', key) + 1
-end
 
 local function has(list, v)
   for _, x in ipairs(list) do
@@ -303,11 +342,6 @@ local function evict()
   if #old > 0 then redis.call('ZREMRANGEBYSCORE', K .. 'ix', '-inf', now) end
 end
 
-local function score(sb, hx, ta)
-  local ix = redis.call('ZRANGE', K .. 'ix', 0, 0, 'WITHSCORES')
-  redis.call('ZADD', B .. 'wake', math.min(sb, hx, ta + MTTL, ix[2] and tonumber(ix[2]) or INF), sid)
-end
-
 local function save()
   if #S == 0 then M.sb = INF end
   local args = {'HSET', K .. 'm', 'ep', M.ep, 'st', M.st, 'rs', S[1] and S[1].s or 0, 'runs', cjson.encode(S), 'queue', cjson.encode(Q)}
@@ -327,14 +361,6 @@ local function release()
   end
   evict()
   save()
-end
-
-local function touch()
-  local v = redis.call('HMGET', K .. 'm', 'sb', 'hx')
-  if not v[1] then return false end
-  redis.call('HSET', K .. 'm', 'ta', now)
-  score(tonumber(v[1]), tonumber(v[2]), now)
-  return true
 end
 
 local function meta()
@@ -463,25 +489,8 @@ function ops.lease()
   return {'ok', r.l, r.u}
 end
 
-function ops.read()
-  local v = redis.call('HMGET', K .. 'm', 'ep', 'et', 'ct', 'rs')
-  if not v[1] then return {'not_found'} end
-  local log = ARGV[X] == '1' and 'c' or 'e'
-  local top, after, limit = tonumber(log == 'c' and v[3] or v[2]), tonumber(ARGV[X + 1]), tonumber(ARGV[X + 2])
-  local out = {}
-  if limit > 0 and after < top then
-    out = redis.call('XRANGE', K .. log, (after + 1) .. '-0', '+', 'COUNT', limit)
-  end
-  return {'ok', v[1], first(K .. log, top), top, tonumber(v[4]), out}
-end
-
-function ops.touch()
-  return {touch() and 'ok' or 'not_found'}
-end
-
 function ops.tick()
   local idle = tonumber(ARGV[X])
-  local due = redis.call('ZRANGEBYSCORE', B .. 'wake', '-inf', now, 'LIMIT', 0, 256)
   for _, id in ipairs(due) do
     if not load(id) then
       redis.call('ZREM', B .. 'wake', id)

@@ -39,6 +39,7 @@ type (
 		c         redis.UniversalClient
 		hub       *hub
 		prefix    string
+		keys      [buckets]string
 		retention hotwindow.Retention
 		clock     func() time.Time
 		newEpoch  func() string
@@ -100,6 +101,9 @@ func Open(url string, cluster bool, opts ...Option) (*Storage, error) {
 	for _, opt := range opts {
 		opt(s)
 	}
+	for i := range s.keys {
+		s.keys[i] = fmt.Sprintf("%s:{b%04d}:", s.prefix, i)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := script.Load(ctx, c).Err(); err != nil {
@@ -129,14 +133,16 @@ func (s *Storage) Close() error {
 	return s.c.Close()
 }
 
-func (s *Storage) bucket(b uint32) string { return fmt.Sprintf("%s:{b%04d}:", s.prefix, b) }
+func (s *Storage) bucket(b uint32) string { return s.keys[b] }
 
 func (s *Storage) argv(op, id string, args ...any) []any {
 	now, r := "", s.retention
 	if s.clock != nil {
 		now = strconv.FormatInt(s.clock().UnixMilli(), 10)
 	}
-	return append([]any{op, id, now, r.HistoryTTL.Milliseconds(), r.MaxHistoryBytes, r.MaxActiveRunBytes, r.MetaTTL.Milliseconds(), r.IdempotencyWindow.Milliseconds()}, args...)
+	v := make([]any, 0, 8+len(args))
+	v = append(v, op, id, now, r.HistoryTTL.Milliseconds(), r.MaxHistoryBytes, r.MaxActiveRunBytes, r.MetaTTL.Milliseconds(), r.IdempotencyWindow.Milliseconds())
+	return append(v, args...)
 }
 
 func (s *Storage) session(ctx context.Context, op, id string, args ...any) ([]any, error) {
@@ -186,11 +192,16 @@ func (s *Storage) refresh(err error) error {
 }
 
 func (s *Storage) everyBucket(ctx context.Context, op string, args ...any) ([]*redis.Cmd, error) {
-	keys, argv := make([]string, buckets), make([][]any, buckets)
-	for i := range keys {
-		keys[i], argv[i] = s.bucket(uint32(i)), s.argv(op, "", args...)
+	argv := make([][]any, buckets)
+	for i := range argv {
+		// With server time the arguments are identical across all slots.
+		if i == 0 || s.clock != nil {
+			argv[i] = s.argv(op, "", args...)
+		} else {
+			argv[i] = argv[0]
+		}
 	}
-	return s.batch(ctx, keys, argv)
+	return s.batch(ctx, s.keys[:], argv)
 }
 
 func (s *Storage) watch(id string, kind int) <-chan struct{} {
