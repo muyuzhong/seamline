@@ -15,6 +15,10 @@ if op == 'read' then
   local out = {}
   if limit > 0 and after < top then
     out = redis.call('XRANGE', K .. log, (after + 1) .. '-0', '+', 'COUNT', limit)
+    -- Only the stream ID, body and timestamp cross the wire.
+    for _, rec in ipairs(out) do
+      rec[2], rec[3] = rec[2][2], rec[2][4]
+    end
   end
   return {'ok', v[1], first(K .. log, top), top, tonumber(v[4]), out}
 end

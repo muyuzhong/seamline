@@ -371,10 +371,9 @@ func (s *Storage) read(ctx context.Context, id string, commands bool, after uint
 	dst, last := make([]model.RawEvent, 0, len(recs)), after
 	for _, x := range recs {
 		rec := list(x)
-		fields := list(rec[1])
 		last, _ = strconv.ParseUint(strings.TrimSuffix(str(rec[0]), "-0"), 10, 64)
-		ms, _ := strconv.ParseInt(str(fields[3]), 10, 64)
-		dst = append(dst, model.RawEvent{Seq: last, JSON: encodeEvent(last, w.Epoch, str(fields[1]), ms)})
+		ms, _ := strconv.ParseInt(str(rec[2]), 10, 64)
+		dst = append(dst, model.RawEvent{Seq: last, JSON: encodeEvent(last, w.Epoch, str(rec[1]), ms)})
 	}
 	if limit <= 0 || last < w.LatestSeq {
 		return w, dst, nil, nil
