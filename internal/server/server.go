@@ -293,12 +293,16 @@ func (s *sseWriter) stream(ctx context.Context, st *broker.Stream, keepalive tim
 	defer ticker.Stop()
 	for {
 		reset, evs, wait, err := st.Next(ctx)
-		s.appendFrames(idPrefix, reset, evs)
+		drained, writeErr := s.writeFrames(idPrefix, reset, evs)
+		clear(evs) // An idle stream must not retain the last batch's payloads.
+		if writeErr != nil {
+			return
+		}
 		if err != nil {
 			s.streamError(err)
 			return
 		}
-		if wait == nil && len(s.buf) < sseFlushThreshold {
+		if wait == nil && !drained {
 			continue
 		}
 		if s.flush() != nil || (wait != nil && !s.await(ctx, st, wait, ticker)) {
@@ -320,22 +324,35 @@ func (s *sseWriter) await(ctx context.Context, st *broker.Stream, wait <-chan st
 	return false
 }
 
-func (s *sseWriter) appendFrames(idPrefix []byte, reset *model.CursorReset, evs []model.RawEvent) {
+// Drain complete frames at the byte threshold. The caller still flushes HTTP
+// at the end of the read batch, even when the last chunk is small.
+func (s *sseWriter) writeFrames(idPrefix []byte, reset *model.CursorReset, evs []model.RawEvent) (bool, error) {
 	if reset != nil {
 		s.buf, _ = appendControlFrame(s.buf, "cursor_reset", reset)
 	}
 	n := 0
 	for i := range evs {
 		n += len(idPrefix) + len(evs[i].JSON) + 32
+		if n >= sseFlushThreshold {
+			break
+		}
 	}
 	s.buf = slices.Grow(s.buf, n)
+	drained := false
 	for i := range evs {
 		s.buf = append(s.buf, idPrefix...)
 		s.buf = strconv.AppendUint(s.buf, evs[i].Seq, 10)
 		s.buf = append(s.buf, "\ndata: "...)
 		s.buf = append(s.buf, evs[i].JSON...)
 		s.buf = append(s.buf, "\n\n"...)
+		if len(s.buf) >= sseFlushThreshold {
+			drained = true
+			if err := s.drain(); err != nil {
+				return false, err
+			}
+		}
 	}
+	return drained, nil
 }
 
 func appendControlFrame(dst []byte, event string, v any) ([]byte, error) {
@@ -357,10 +374,15 @@ func (s *sseWriter) streamError(err error) {
 	_ = s.flush()
 }
 
+func (s *sseWriter) drain() error {
+	_, err := s.w.Write(s.buf)
+	s.buf = s.buf[:0]
+	return err
+}
+
 func (s *sseWriter) flush() error {
 	if len(s.buf) > 0 {
-		_, err := s.w.Write(s.buf)
-		if s.buf = s.buf[:0]; err != nil {
+		if err := s.drain(); err != nil {
 			return err
 		}
 	}

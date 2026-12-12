@@ -115,12 +115,20 @@ func BenchmarkSSELiveFanout(b *testing.B) {
 }
 
 func BenchmarkSSEReplay1000Events(b *testing.B) {
+	benchmarkSSEReplay(b, 1000, json.RawMessage(`{"text":"hello world token delta"}`))
+}
+
+func BenchmarkSSEReplayLargePayloads(b *testing.B) {
+	benchmarkSSEReplay(b, 64, json.RawMessage(`"`+strings.Repeat("x", 64<<10)+`"`))
+}
+
+func benchmarkSSEReplay(b *testing.B, count int, payload json.RawMessage) {
 	store := hotwindow.NewMemoryStorage()
 	brk := broker.New(store, broker.Config{})
 	defer func() { _ = brk.Close() }()
 	ctx := context.Background()
-	req := model.PublishRequest{Type: "assistant_delta", Payload: json.RawMessage(`{"text":"hello world token delta"}`)}
-	for i := 0; i < 1000; i++ {
+	req := model.PublishRequest{Type: "assistant_delta", Payload: payload}
+	for range count {
 		if _, err := brk.Publish(ctx, "replay-s", req); err != nil {
 			b.Fatal(err)
 		}
@@ -130,7 +138,7 @@ func BenchmarkSSEReplay1000Events(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		rctx, cancel := context.WithCancel(ctx)
 		r := httptest.NewRequest(http.MethodGet, "/v1/sessions/replay-s/stream", nil).WithContext(rctx)
-		w := &eventCountRecorder{wantEvents: 1000, cancel: cancel}
+		w := &eventCountRecorder{wantEvents: count, cancel: cancel}
 		h.ServeHTTP(w, r)
 		cancel()
 	}

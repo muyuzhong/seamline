@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,6 +26,36 @@ func TestSSELargeReplaySpansReadBatches(t *testing.T) {
 		}
 	}
 	assertReplaySeqs(t, h, "/v1/sessions/large/stream", 1, 2100)
+}
+
+func TestSSEReplayDrainsWholeFramesWithinOneBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := hotwindow.NewMemoryStorage()
+	brk := broker.New(store, broker.Config{})
+	defer func() { _ = brk.Close() }()
+	sizes := []int{1, 16 << 10, 16 << 10, 64 << 10, 7}
+	for _, n := range sizes {
+		req := model.PublishRequest{Type: "msg", Payload: json.RawMessage(`"` + strings.Repeat("x", n) + `"`)}
+		if _, err := brk.Publish(ctx, "mixed", req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	win, events, _, err := store.Read(ctx, "mixed", false, 0, len(sizes), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want strings.Builder
+	fmt.Fprintf(&want, ": connected epoch=%s\n\n", win.Epoch)
+	for _, ev := range events {
+		fmt.Fprintf(&want, "id: %s:%d\ndata: %s\n\n", win.Epoch, ev.Seq, ev.JSON)
+	}
+	w := &seqCollector{wantCount: len(sizes), cancel: cancel}
+	r := httptest.NewRequest(http.MethodGet, "/v1/sessions/mixed/stream", nil).WithContext(ctx)
+	NewHandler(brk, Config{}).ServeHTTP(w, r)
+	if w.buf.String() != want.String() || w.writes < 2 || w.flushes != 1 {
+		t.Fatalf("got %d bytes in %d writes and %d flushes, want %d bytes in multiple writes and one flush", w.buf.Len(), w.writes, w.flushes, want.Len())
+	}
 }
 
 func assertReplaySeqs(t *testing.T, h http.Handler, path string, wantFirst, wantLast int) {
@@ -66,11 +97,12 @@ func lastOrZero(s []uint64) uint64 {
 }
 
 type seqCollector struct {
-	hdr       http.Header
-	buf       strings.Builder
-	seen      int
-	wantCount int
-	cancel    context.CancelFunc
+	hdr             http.Header
+	buf             strings.Builder
+	seen            int
+	writes, flushes int
+	wantCount       int
+	cancel          context.CancelFunc
 }
 
 func (c *seqCollector) Header() http.Header {
@@ -80,6 +112,7 @@ func (c *seqCollector) Header() http.Header {
 	return c.hdr
 }
 func (c *seqCollector) Write(p []byte) (int, error) {
+	c.writes++
 	c.buf.Write(p)
 	c.seen += strings.Count(string(p), "\ndata: ")
 	if c.seen >= c.wantCount {
@@ -88,4 +121,4 @@ func (c *seqCollector) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 func (c *seqCollector) WriteHeader(int) {}
-func (c *seqCollector) Flush()          {}
+func (c *seqCollector) Flush()          { c.flushes++ }
