@@ -158,13 +158,9 @@ func streamEndpoint(keepalive time.Duration, open func(context.Context, string, 
 			st, err = open(r.Context(), r.PathValue("id"), after)
 		}
 		if err != nil {
-			if sse != nil {
-				sse.release()
-			}
 			writeErr(w, r, err)
 			return
 		}
-		defer sse.release()
 		defer st.Close()
 		sse.stream(r.Context(), st, keepalive)
 	}
@@ -256,8 +252,12 @@ func newSSEWriter(w http.ResponseWriter) (*sseWriter, error) {
 	if !ok {
 		return nil, errStreamingUnsupported
 	}
-	bp, _ := sseBufPool.Get().(*[]byte)
-	return &sseWriter{w: w, f: f, bp: bp, buf: (*bp)[:0]}, nil
+	return &sseWriter{w: w, f: f}, nil
+}
+
+func (s *sseWriter) acquire() {
+	s.bp, _ = sseBufPool.Get().(*[]byte)
+	s.buf = *s.bp
 }
 
 func (s *sseWriter) release() {
@@ -283,6 +283,8 @@ func (s *sseWriter) openHeaders(epoch string) {
 }
 
 func (s *sseWriter) stream(ctx context.Context, st *broker.Stream, keepalive time.Duration) {
+	s.acquire()
+	defer s.release()
 	s.openHeaders(st.Epoch)
 	idPrefix := []byte("id: " + st.Epoch + ":")
 	ticker := time.NewTicker(keepalive)
@@ -308,10 +310,14 @@ func (s *sseWriter) stream(ctx context.Context, st *broker.Stream, keepalive tim
 }
 
 func (s *sseWriter) await(ctx context.Context, st *broker.Stream, wait <-chan struct{}, ticker *time.Ticker) bool {
+	// Idle connections can outlive a replay by hours.
+	s.release()
 	select {
 	case <-wait:
+		s.acquire()
 		return true
 	case <-ticker.C:
+		s.acquire()
 		s.buf = append(s.buf, ": keepalive\n\n"...)
 		return s.flush() == nil
 	case <-ctx.Done():
