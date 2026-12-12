@@ -3,6 +3,7 @@ package model
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -26,7 +27,27 @@ func AppendJSONString(dst []byte, s string) []byte {
 	return append(append(append(dst, '"'), s...), '"')
 }
 
+// Size the common unescaped case for a uint64 sequence and a UTC timestamp.
+func eventJSONSize(ev *Event) int {
+	const fixed = len(`{"seq":18446744073709551615,"epoch":"","type":"","created_at":"2006-01-02T15:04:05.999999999Z"}`)
+	n := fixed + len(ev.Epoch) + len(ev.Type)
+	if ev.RunID != "" {
+		n += len(`,"run_id":""`) + len(ev.RunID)
+	}
+	if ev.ParentRunID != "" {
+		n += len(`,"parent_run_id":""`) + len(ev.ParentRunID)
+	}
+	if ev.InterruptID != "" {
+		n += len(`,"interrupt_id":""`) + len(ev.InterruptID)
+	}
+	if len(ev.Payload) > 0 {
+		n += len(`,"payload":`) + len(ev.Payload)
+	}
+	return n
+}
+
 func AppendEventJSON(dst []byte, ev *Event) []byte {
+	dst = slices.Grow(dst, eventJSONSize(ev))
 	dst = append(dst, `{"seq":`...)
 	dst = strconv.AppendUint(dst, ev.Seq, 10)
 	dst = append(dst, `,"epoch":`...)

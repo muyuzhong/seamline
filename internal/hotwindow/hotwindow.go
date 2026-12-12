@@ -153,7 +153,7 @@ func (l *orderedLog) push(epoch string, e model.Entry, size int64, now time.Time
 	if l.count == len(l.buf) {
 		l.grow()
 	}
-	raw := model.AppendEventJSON(make([]byte, 0, size+int64(len(epoch))+128), &ev)
+	raw := model.AppendEventJSON(nil, &ev)
 	l.buf[(l.head+l.count)&(len(l.buf)-1)] = record{seq: ev.Seq, createdAt: ev.CreatedAt, size: size, raw: raw}
 	l.count++
 	l.top = ev.Seq
