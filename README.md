@@ -322,6 +322,20 @@ Seamline orders events, retains them for short-term replay, delivers them to mul
 - **Phase 2b (Done — Stateful Agent Control Plane):** `run_policy` (`reject` / `interrupt` / `enqueue`), `run_id` fencing, run-scoped resumable command stream (`cancel` / `steer`), atomic `interrupt_id` approval gates (`waiting_approval`), and worker heartbeat leases (`worker_lost`).
 - **Phase 3 (In progress — Scale-Out):** Nested sub-runs, the shared Redis/Valkey storage backend, and multi-instance failover verification (done); publisher/subscriber token authentication and `/metrics` observability (planned).
 
+### Proposed development sequence
+
+Verify the current protocol and performance before completing Phase 3 authentication and metrics. Each round below is planned. Its results will guide any implementation changes.
+
+| Round | Deliverable | Acceptance criteria |
+|---|---|---|
+| 1 · Performance baseline | Reuse the publish, SSE replay, and fan-out benchmarks. Add cases for Redis writes with queued runs and protected history, plus idle memory after replay | Record versions, environment, workloads, and commands. Report the median and range of at least five runs in the same environment. Measure allocation per operation and retained idle memory separately |
+| 2 · Recovery and interaction | Follow a run through publishing, disconnect, cross-instance resume, approval, cancellation, and completion. Cover expired cursors and worker loss | Valid cursors resume at the next event. Invalid cursors trigger explicit resets. Cancellation requests are distinct from worker outcomes. Workers cannot append deltas to sealed runs. Check the same protocol on both backends and use shared storage for cross-instance tests |
+| 3 · Optional authentication | Define endpoint permissions for workers, clients, and operators. Implement session-scoped access and verify native browser EventSource connections and reconnects | Existing clients continue to work with authentication off. With it on, test expired credentials, cross-session access, separate publish and subscribe permissions, command direction, and session listing |
+| 4 · Operational metrics | Expose per-instance connections, publishes, replays, cursor resets, and storage latency through `/metrics` | Check counters against known traffic and verify endpoint access. Exclude session IDs, run IDs, and arbitrary event names from labels. Measure overhead against round 1 |
+| 5 · Soak and failover tests | Run an isolated one-hour mixed workload before a 24-hour run. Cover reconnect bursts, hot sessions, slow consumers, and Redis failover | Record end-to-end p99 latency, heap usage, goroutine count, and recovery time. Account for resource use after load subsides. Report lost acknowledged writes and duplicate approvals separately. Require zero silent cursor forks |
+
+Verify and commit each round independently. Revisit Redis run storage or queue indexing only when a reproducible workload exposes a bottleneck. Document compatibility impact and rollback options before changing protocols, storage formats, or default behavior.
+
 ---
 
 ## License
