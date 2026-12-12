@@ -214,7 +214,9 @@ func parseMeta(v []any) model.SessionMeta {
 		SessionID: str(v[1]), Epoch: str(v[2]), State: model.SessionState(str(v[3])), EarliestSeq: uint64(num(v[4])), LatestSeq: uint64(num(v[5])),
 		CommandEarliestSeq: uint64(num(v[6])), CommandLatestSeq: uint64(num(v[7])), CreatedAt: at(num(v[8])), UpdatedAt: at(num(v[9])),
 	}
-	for i, x := range list(v[10]) {
+	runs, queue := list(v[10]), list(v[11])
+	m.SubRuns = slices.Grow(m.SubRuns, max(0, len(runs)-1))
+	for i, x := range runs {
 		r := list(x)
 		for _, p := range list(r[5]) {
 			m.PendingInterruptIDs = append(m.PendingInterruptIDs, str(p))
@@ -232,7 +234,8 @@ func parseMeta(v []any) model.SessionMeta {
 	if len(m.PendingInterruptIDs) > 0 {
 		m.State = model.StateWaitingApproval
 	}
-	for _, q := range list(v[11]) {
+	m.QueuedRunIDs = slices.Grow(m.QueuedRunIDs, len(queue))
+	for _, q := range queue {
 		m.QueuedRunIDs = append(m.QueuedRunIDs, str(q))
 	}
 	return m

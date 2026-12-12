@@ -8,8 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"maps"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -145,7 +143,11 @@ func (b *Broker) subCount(id string) int {
 func (b *Broker) openSessions() []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return slices.Collect(maps.Keys(b.subs))
+	ids := make([]string, 0, len(b.subs))
+	for id := range b.subs {
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 func (b *Broker) CreateSession(ctx context.Context, id string) (model.SessionMeta, error) {

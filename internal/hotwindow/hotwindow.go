@@ -258,11 +258,8 @@ func (l *orderedLog) rememberIdem(key string, seq uint64, now time.Time, ttl tim
 	l.idemQ = append(l.idemQ, idemOrder{key: key, expiresAt: exp})
 }
 
-func (r *run) leaseInfo() *model.Lease {
-	if r.leaseUntil.IsZero() {
-		return nil
-	}
-	return &model.Lease{TTLMs: r.lease.Milliseconds(), ExpiresAt: r.leaseUntil.UTC()}
+func (r *run) leaseInfo() model.Lease {
+	return model.Lease{TTLMs: r.lease.Milliseconds(), ExpiresAt: r.leaseUntil.UTC()}
 }
 
 func (s *stream) meta(id string) model.SessionMeta {
@@ -270,17 +267,24 @@ func (s *stream) meta(id string) model.SessionMeta {
 		SessionID: id, Epoch: s.epoch, State: s.state, EarliestSeq: s.events.earliest(), LatestSeq: s.events.top,
 		CommandEarliestSeq: s.commands.earliest(), CommandLatestSeq: s.commands.top, CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
 	}
+	m.SubRuns = slices.Grow(m.SubRuns, max(0, len(s.runs)-1))
 	for i, r := range s.runs {
+		var lease *model.Lease
+		if !r.leaseUntil.IsZero() {
+			v := r.leaseInfo()
+			lease = &v
+		}
 		m.PendingInterruptIDs = append(m.PendingInterruptIDs, r.pending...)
 		if i == 0 {
-			m.ActiveRunStartSeq, m.ActiveRunID, m.Lease = r.start, r.id, r.leaseInfo()
+			m.ActiveRunStartSeq, m.ActiveRunID, m.Lease = r.start, r.id, lease
 		} else {
-			m.SubRuns = append(m.SubRuns, model.SubRun{RunID: r.id, ParentRunID: r.parent.id, StartSeq: r.start, Lease: r.leaseInfo()})
+			m.SubRuns = append(m.SubRuns, model.SubRun{RunID: r.id, ParentRunID: r.parent.id, StartSeq: r.start, Lease: lease})
 		}
 	}
 	if len(m.PendingInterruptIDs) > 0 {
 		m.State = model.StateWaitingApproval
 	}
+	m.QueuedRunIDs = slices.Grow(m.QueuedRunIDs, len(s.queue))
 	for _, t := range s.queue {
 		m.QueuedRunIDs = append(m.QueuedRunIDs, t.entry.RunID)
 	}
@@ -852,7 +856,7 @@ func (m *MemoryStorage) RenewLease(ctx context.Context, id, runID string, ttl ti
 	}
 	now := m.clock()
 	r.lease, r.leaseUntil, s.touchedAt = ttl, now.Add(ttl), now
-	return *r.leaseInfo(), nil
+	return r.leaseInfo(), nil
 }
 
 func (m *MemoryStorage) SealExpiredRuns(ctx context.Context, idleTimeout time.Duration) error {
