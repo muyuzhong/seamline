@@ -77,6 +77,15 @@ func TestCommandsReachLateAndReconnectingWorkers(t *testing.T) {
 	if meta := mustInspect(t, b, sid); meta.CommandEarliestSeq != 3 || meta.CommandLatestSeq != 2 || meta.ActiveRunID != "" {
 		t.Fatalf("the end of the run must drop its commands: %+v", meta)
 	}
+	late, err := b.OpenCommandStream(ctx, sid, early.Cursor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer late.Close()
+	reset, batch, wait, err := late.Next(ctx)
+	if err != nil || reset == nil || reset.Reason != model.ResetCursorExpired || reset.EarliestSeq != 3 || reset.LatestSeq != 2 || len(batch) != 0 || wait == nil {
+		t.Fatalf("a reconnect after run end must use the empty command window: reset=%+v batch=%v wait=%v err=%v", reset, batch, wait, err)
+	}
 	for _, want := range []string{model.TypeRunStarted, model.TypeRunInterrupted} {
 		if got := recvEvent(t, events); got.Type != want {
 			t.Fatalf("commands must never reach event subscribers or consume event seqs: got %+v, want %s", got, want)

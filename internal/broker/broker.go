@@ -320,17 +320,18 @@ func (b *Broker) openStream(ctx context.Context, id string, after model.Cursor, 
 	if err := b.admit(ctx, id); err != nil {
 		return nil, err
 	}
-	if _, err := b.store.EnsureStream(ctx, id); err != nil {
-		return nil, err
-	}
-	w, _, _, err := b.store.Read(ctx, id, isCmd, 0, 0, nil)
+	meta, err := b.store.EnsureStream(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	w := model.Window{Epoch: meta.Epoch, EarliestSeq: meta.EarliestSeq, LatestSeq: meta.LatestSeq, ActiveRunStartSeq: meta.ActiveRunStartSeq}
+	if isCmd {
+		w.EarliestSeq, w.LatestSeq = meta.CommandEarliestSeq, meta.CommandLatestSeq
 	}
 	reset, start := resume(after, w)
 	b.track(id, isCmd, 1)
 	// A per-stream done channel keeps thousands of waiting streams off one shared channel lock.
-	st := &Stream{Epoch: w.Epoch, b: b, id: id, isCmd: isCmd, cursor: start, reset: reset, buf: make([]model.RawEvent, 0, streamBatch), done: make(chan struct{})}
+	st := &Stream{Epoch: w.Epoch, b: b, id: id, isCmd: isCmd, cursor: start, reset: reset, done: make(chan struct{})}
 	st.unwatch = context.AfterFunc(b.life, func() { close(st.done) })
 	return st, nil
 }

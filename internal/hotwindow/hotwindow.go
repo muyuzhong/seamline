@@ -198,7 +198,11 @@ func (l *orderedLog) appendAfter(dst []model.RawEvent, seq uint64, limit int) []
 	if first := l.buf[l.head].seq; seq >= first {
 		skip = int(seq - first + 1)
 	}
-	for i := skip; i < min(l.count, skip+limit); i++ {
+	end := min(l.count, skip+limit)
+	if end > skip {
+		dst = slices.Grow(dst, end-skip)
+	}
+	for i := skip; i < end; i++ {
 		r := &l.buf[(l.head+i)&(len(l.buf)-1)]
 		dst = append(dst, model.RawEvent{Seq: r.seq, JSON: r.raw})
 	}
