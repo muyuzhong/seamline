@@ -9,7 +9,7 @@ import (
 )
 
 func SingleLinePayload(p json.RawMessage) (json.RawMessage, error) {
-	if !bytes.ContainsAny(p, "\r\n") {
+	if bytes.IndexByte(p, '\n') < 0 && bytes.IndexByte(p, '\r') < 0 {
 		return p, nil
 	}
 	var buf bytes.Buffer

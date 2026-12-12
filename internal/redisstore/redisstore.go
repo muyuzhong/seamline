@@ -263,7 +263,7 @@ func (s *Storage) write(ctx context.Context, op, id string, e model.Entry) (mode
 	if e.RunPolicy == model.RunPolicyEnqueue {
 		ticket = randomHex(8)
 	}
-	v, err := s.session(ctx, op, id, e.Type, e.RunID, e.ParentRunID, e.InterruptID, string(payload), e.IdempotencyKey, e.IdempotencyTTL.Milliseconds(), string(e.RunPolicy), ticket)
+	v, err := s.session(ctx, op, id, e.Type, e.RunID, e.ParentRunID, e.InterruptID, []byte(payload), e.IdempotencyKey, e.IdempotencyTTL.Milliseconds(), string(e.RunPolicy), ticket)
 	if err != nil {
 		return model.PublishResult{}, err
 	}

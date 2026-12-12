@@ -121,12 +121,10 @@ func NewHandler(b *broker.Broker, cfg Config) http.Handler {
 func publishEndpoint(limit int64, fn func(context.Context, string, model.PublishRequest) (model.PublishResult, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req model.PublishRequest
-		release, err := decodeJSON(w, r, limit, false, &req)
-		if err != nil {
+		if err := decodeJSON(w, r, limit, false, &req); err != nil {
 			writeErr(w, r, err)
 			return
 		}
-		defer release()
 		res, err := fn(r.Context(), r.PathValue("id"), req)
 		if err != nil {
 			writeErr(w, r, err)
@@ -139,12 +137,10 @@ func publishEndpoint(limit int64, fn func(context.Context, string, model.Publish
 func postEndpoint[Req, Resp any](status int, limit int64, optional bool, fn func(context.Context, string, Req) (Resp, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req Req
-		release, err := decodeJSON(w, r, limit, optional, &req)
-		if err != nil {
+		if err := decodeJSON(w, r, limit, optional, &req); err != nil {
 			writeErr(w, r, err)
 			return
 		}
-		defer release()
 		resp, err := fn(r.Context(), r.PathValue("id"), req)
 		writeResult(w, r, status, resp, err)
 	}
@@ -174,35 +170,35 @@ func streamEndpoint(keepalive time.Duration, open func(context.Context, string, 
 	}
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, optional bool, dst any) (func(), error) {
+func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, optional bool, dst any) error {
 	if optional && (r.Body == nil || r.Body == http.NoBody) {
-		return func() {}, nil
+		return nil
 	}
 	buf, _ := bodyBufPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	release := func() {
+	defer func() {
 		if buf.Cap() <= bodyMaxPoolCap {
 			buf.Reset()
 			bodyBufPool.Put(buf)
 		}
+	}()
+	if n := r.ContentLength; n > 0 && n <= limit {
+		buf.Grow(int(n))
 	}
 	// Reading to EOF starts net/http's background read, which cancels r.Context() when the client goes away.
-	_, err := buf.ReadFrom(http.MaxBytesReader(w, r.Body, limit))
-	var tooLarge *http.MaxBytesError
-	switch {
-	case errors.As(err, &tooLarge):
-		release()
-		return nil, errBodyTooLarge
-	case err != nil:
-		release()
-		return nil, errInvalidBody
-	case optional && len(bytes.TrimSpace(buf.Bytes())) == 0:
-		return release, nil
-	case json.Unmarshal(buf.Bytes(), dst) != nil:
-		release()
-		return nil, errInvalidBody
+	if _, err := buf.ReadFrom(http.MaxBytesReader(w, r.Body, limit)); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return errBodyTooLarge
+		}
+		return errInvalidBody
 	}
-	return release, nil
+	if optional && len(bytes.TrimSpace(buf.Bytes())) == 0 {
+		return nil
+	}
+	if json.Unmarshal(buf.Bytes(), dst) != nil {
+		return errInvalidBody
+	}
+	return nil
 }
 
 func writeResult(w http.ResponseWriter, r *http.Request, status int, v any, err error) {
