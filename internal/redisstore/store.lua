@@ -312,33 +312,35 @@ local function appendCommand(e)
   return nil, seq, 0
 end
 
-local function evictable(seq, at, n, rs)
-  if rs ~= 0 and seq >= rs then return false, INF end
-  if M.le ~= 0 and seq >= M.ls and seq <= M.le then return now - M.la >= HTTL, M.la + HTTL end
-  return now - at >= HTTL or (M.eb - M.rb > MAXH and n > 1), at + HTTL
+-- A protected head needs no XRANGE, which would copy its entire payload.
+-- Ordinary history needs the record timestamp and the remaining log size.
+local function keepUntil(seq, rs, at, n)
+  if rs ~= 0 and seq >= rs then return INF end
+  if seq >= M.ls and seq <= M.le then
+    if now - M.la < HTTL then return M.la + HTTL end
+  elseif at and now - at < HTTL and (M.eb - M.rb <= MAXH or n == 1) then
+    return at + HTTL
+  end
 end
 
 local function evict()
   local key, rs = K .. 'e', S[1] and S[1].s or 0
   local n, step, cut = redis.call('XLEN', key), 1, nil
-  local stop = rs ~= 0 and M.et - n + 1 >= rs
-  M.hx = INF
-  while n > 0 and not stop do
+  local exp = keepUntil(M.et - n + 1, rs)
+  while n > 0 and not exp do
     if step > 1024 then
-      M.hx = now
+      exp = now
       break
     end
     for _, x in ipairs(redis.call('XRANGE', key, cut and (cut .. '-0') or '-', '+', 'COUNT', step)) do
       local seq = seqOf(x[1])
-      local ok, exp = evictable(seq, tonumber(x[2][4]), n, rs)
-      if not ok then
-        M.hx, stop = exp, true
-        break
-      end
+      exp = keepUntil(seq, rs, tonumber(x[2][4]), n)
+      if exp then break end
       M.eb, n, cut = M.eb - tonumber(x[2][6]), n - 1, seq + 1
     end
     step = step * 2
   end
+  M.hx = exp or INF
   if cut then redis.call('XTRIM', key, 'MINID', cut) end
   local old = redis.call('ZRANGEBYSCORE', K .. 'ix', '-inf', now)
   for _, f in ipairs(old) do
