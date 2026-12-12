@@ -1,7 +1,6 @@
 package hotwindow
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -977,7 +976,13 @@ func (m *MemoryStorage) List(ctx context.Context) ([]model.SessionMeta, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var out []model.SessionMeta
+	// Count without locking individual streams. Concurrent changes only affect the capacity hint.
+	total := 0
+	m.streams.Range(func(_, _ any) bool {
+		total++
+		return true
+	})
+	out := slices.Grow([]model.SessionMeta(nil), total)
 	m.streams.Range(func(k, v any) bool {
 		id, okID := k.(string)
 		s, okS := v.(*stream)
@@ -991,8 +996,6 @@ func (m *MemoryStorage) List(ctx context.Context) ([]model.SessionMeta, error) {
 		s.mu.RUnlock()
 		return true
 	})
-	slices.SortFunc(out, func(a, b model.SessionMeta) int {
-		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.SessionID, b.SessionID))
-	})
+	model.SortSessions(out)
 	return out, nil
 }

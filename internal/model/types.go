@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -168,3 +169,13 @@ type (
 		SubscriberCount int         `json:"subscriber_count"`
 	}
 )
+
+func SortSessions(sessions []SessionMeta) {
+	// Compare by index to avoid copying two full snapshots per comparison.
+	sort.Slice(sessions, func(i, j int) bool {
+		if c := sessions[i].CreatedAt.Compare(sessions[j].CreatedAt); c != 0 {
+			return c < 0
+		}
+		return sessions[i].SessionID < sessions[j].SessionID
+	})
+}

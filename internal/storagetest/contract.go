@@ -980,7 +980,7 @@ func testMetaTTLDropsIdleStreamAndRotatesEpoch(t *testing.T, b Backend) {
 	ctx := context.Background()
 	t0 := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
 	clock := newTestClock(t0)
-	s := b.open(t, Options{Epochs: fixedEpochs("ep-1", "ep-2", "ep-3"), Clock: clock.Now, Retention: hotwindow.Retention{MetaTTL: time.Hour}})
+	s := b.open(t, Options{Epochs: fixedEpochs("ep-1", "ep-2", "ep-3", "ep-4"), Clock: clock.Now, Retention: hotwindow.Retention{MetaTTL: time.Hour}})
 	idle := newWriter(t, s, "idle")
 	newWriter(t, s, "kept")
 	idle.must("msg", 1)
@@ -1003,6 +1003,11 @@ func testMetaTTLDropsIdleStreamAndRotatesEpoch(t *testing.T, b Backend) {
 	info, err := s.EnsureStream(ctx, "idle")
 	if err != nil || info.Epoch != "ep-3" || info.LatestSeq != 0 {
 		t.Fatalf("recreated stream must start a new epoch at seq 0: %+v err=%v", info, err)
+	}
+	newWriter(t, s, "another")
+	list, err := s.List(ctx)
+	if err != nil || len(list) != 3 || list[0].SessionID != "kept" || list[1].SessionID != "another" || list[2].SessionID != "idle" {
+		t.Fatalf("List must order by creation time, then ID: %+v err=%v", list, err)
 	}
 }
 

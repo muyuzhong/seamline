@@ -418,14 +418,16 @@ func (s *Storage) List(ctx context.Context) ([]model.SessionMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []model.SessionMeta
+	total := 0
+	for _, c := range cmds {
+		total += len(list(c.Val()))
+	}
+	out := slices.Grow([]model.SessionMeta(nil), total)
 	for _, c := range cmds {
 		for _, v := range list(c.Val()) {
 			out = append(out, parseMeta(list(v)))
 		}
 	}
-	slices.SortFunc(out, func(a, b model.SessionMeta) int {
-		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.SessionID, b.SessionID))
-	})
+	model.SortSessions(out)
 	return out, nil
 }
