@@ -38,8 +38,8 @@ end
 local function seqOf(id) return tonumber(string.match(id, '^%d+')) end
 
 local function first(key, top)
-  local x = redis.call('XRANGE', key, '-', '+', 'COUNT', 1)
-  return x[1] and seqOf(x[1][1]) or top + 1
+  -- IDs are consecutive and trimming only removes a prefix.
+  return top - redis.call('XLEN', key) + 1
 end
 
 local function has(list, v)
@@ -272,7 +272,8 @@ end
 
 local function evict()
   local key, rs = K .. 'e', S[1] and S[1].s or 0
-  local n, step, cut, stop = redis.call('XLEN', key), 1, nil, false
+  local n, step, cut = redis.call('XLEN', key), 1, nil
+  local stop = rs ~= 0 and M.et - n + 1 >= rs
   M.hx = INF
   while n > 0 and not stop do
     if step > 1024 then
