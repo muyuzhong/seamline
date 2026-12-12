@@ -98,7 +98,9 @@ func testEnqueueAcrossHandles(t *testing.T, b Backend) {
 	start := func(ctx context.Context, runID string) <-chan error {
 		done := make(chan error, 1)
 		go func() {
-			_, err := waiter.Append(ctx, w.id, model.Entry{Type: model.TypeRunStarted, RunID: runID, RunPolicy: model.RunPolicyEnqueue})
+			_, err := waiter.Append(ctx, w.id, model.Entry{
+				Type: model.TypeRunStarted, RunID: runID, RunPolicy: model.RunPolicyEnqueue, Payload: []byte(`"` + runID + `"`),
+			})
 			done <- err
 		}()
 		return done
@@ -117,6 +119,9 @@ func testEnqueueAcrossHandles(t *testing.T, b Backend) {
 	}
 	next := start(ctx, "run_b")
 	queued("run_b")
+	if _, err := w.s.Append(ctx, w.id, model.Entry{Type: "delta", RunID: "run_a"}); err != nil {
+		t.Fatalf("write while run_b waits: %v", err)
+	}
 	gone, leave := context.WithCancel(ctx)
 	left := start(gone, "run_c")
 	queued("run_b", "run_c")
@@ -135,6 +140,10 @@ func testEnqueueAcrossHandles(t *testing.T, b Backend) {
 	}
 	if m := metaOf(t, waiter, w.id); m.ActiveRunID != "run_b" || m.ActiveRunStartSeq != end.Seq+1 || len(m.QueuedRunIDs) != 0 {
 		t.Fatalf("run_b must start right after run_a ends on the other handle: end=%d meta=%+v", end.Seq, m)
+	}
+	events, _ := readLog(t, waiter, w.id, false, end.Seq)
+	if len(events) != 1 || string(events[0].Payload) != `"run_b"` {
+		t.Fatalf("queued payload lost during handoff: %+v", events)
 	}
 }
 

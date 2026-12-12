@@ -73,14 +73,19 @@ end
 
 local function load(id)
   sid, K = id, B .. 's:' .. id .. ':'
-  local raw = redis.call('HGETALL', K .. 'm')
-  if #raw == 0 then return false end
-  M = {}
-  for i = 1, #raw, 2 do M[raw[i]] = raw[i + 1] end
-  for _, f in ipairs(NUMS) do M[f] = tonumber(M[f]) end
-  S, Q, flags = cjson.decode(M.runs), cjson.decode(M.queue), {}
+  local raw = redis.call('HMGET', K .. 'm', 'ep', 'rp', 'st', 'runs', unpack(NUMS))
+  if not raw[1] then return false end
+  M = {ep = raw[1], rp = raw[2], st = raw[3]}
+  for i, f in ipairs(NUMS) do M[f] = tonumber(raw[i + 4]) end
+  S, Q, flags = cjson.decode(raw[4]), nil, {}
   fence()
   return true
+end
+
+-- Queued entries include full payloads. Active runs rarely need them.
+local function queue()
+  Q = Q or cjson.decode(redis.call('HGET', K .. 'm', 'queue'))
+  return Q
 end
 
 local function seqOf(id) return tonumber(string.match(id, '^%d+')) end
@@ -253,7 +258,7 @@ end
 
 local function enqueue(e, tid)
   if find(e.r) then return 'exists' end
-  for i, t in ipairs(Q) do
+  for i, t in ipairs(queue()) do
     if t.e.r == e.r then
       if e.k == '' or e.k ~= t.e.k then return 'exists' end
       settle(t.t, 'exists')
@@ -348,7 +353,8 @@ end
 
 local function save()
   if #S == 0 then M.sb = INF end
-  local args = {'HSET', K .. 'm', 'ep', M.ep, 'st', M.st, 'rs', S[1] and S[1].s or 0, 'runs', cjson.encode(S), 'queue', cjson.encode(Q)}
+  local args = {'HSET', K .. 'm', 'ep', M.ep, 'st', M.st, 'rs', S[1] and S[1].s or 0, 'runs', cjson.encode(S)}
+  if Q then args[#args + 1], args[#args + 2] = 'queue', cjson.encode(Q) end
   for _, f in ipairs(NUMS) do
     local n = #args
     args[n + 1], args[n + 2] = f, M[f]
@@ -359,7 +365,7 @@ local function save()
 end
 
 local function release()
-  while #S == 0 and #Q > 0 do
+  while #S == 0 and #queue() > 0 do
     local t = table.remove(Q, 1)
     settle(t.t, appendEvent(t.e))
   end
@@ -370,7 +376,7 @@ end
 local function meta()
   local runs, queued = {}, {}
   for i, r in ipairs(S) do runs[i] = {r.id, r.p, r.s, r.l, r.u, r.pe} end
-  for i, t in ipairs(Q) do queued[i] = t.e.r end
+  for i, t in ipairs(queue()) do queued[i] = t.e.r end
   return {'ok', sid, M.ep, M.st, first(K .. 'e', M.et), M.et, first(K .. 'c', M.ct), M.ct, M.ca, M.ua, runs, queued}
 end
 
@@ -470,7 +476,7 @@ function ops.take()
     redis.call('ZREM', K .. 'ix', 'q' .. tid)
     return {'done', M.ep, res}
   end
-  for i, t in ipairs(Q) do
+  for i, t in ipairs(queue()) do
     if t.t == tid then
       if ARGV[X + 1] ~= '1' then return {'queued'} end
       table.remove(Q, i)
