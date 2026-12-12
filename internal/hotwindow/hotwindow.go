@@ -91,7 +91,9 @@ type (
 		wake                  chan struct{}
 	}
 	run struct {
-		id, parent            string
+		id                    string
+		parent                *run
+		index                 int // position in stream.runs
 		start                 uint64
 		pending               []string
 		lease                 time.Duration
@@ -105,7 +107,8 @@ type (
 		epoch                           string
 		events, commands                orderedLog
 		state                           model.SessionState
-		runs                            []*run // runs[0] is the root and every run follows its parent
+		runs                            []*run          // runs[0] is the root and every run follows its parent
+		subRuns                         map[string]*run // indexed by ID only for non-root runs
 		lastStart, lastEnd              uint64
 		runBytes                        int64
 		queue                           []*ticket
@@ -268,7 +271,7 @@ func (s *stream) meta(id string) model.SessionMeta {
 		if i == 0 {
 			m.ActiveRunStartSeq, m.ActiveRunID, m.Lease = r.start, r.id, r.leaseInfo()
 		} else {
-			m.SubRuns = append(m.SubRuns, model.SubRun{RunID: r.id, ParentRunID: r.parent, StartSeq: r.start, Lease: r.leaseInfo()})
+			m.SubRuns = append(m.SubRuns, model.SubRun{RunID: r.id, ParentRunID: r.parent.id, StartSeq: r.start, Lease: r.leaseInfo()})
 		}
 	}
 	if len(m.PendingInterruptIDs) > 0 {
@@ -290,12 +293,10 @@ func (s *stream) rootStart() uint64 {
 }
 
 func (s *stream) find(id string) *run {
-	for _, r := range s.runs {
-		if r.id == id {
-			return r
-		}
+	if len(s.runs) > 0 && s.runs[0].id == id {
+		return s.runs[0]
 	}
-	return nil
+	return s.subRuns[id]
 }
 
 func (s *stream) holder(interruptID string) *run {
@@ -308,9 +309,15 @@ func (s *stream) holder(interruptID string) *run {
 }
 
 func (s *stream) subtree(r *run) []*run {
+	if r == s.runs[0] {
+		return s.runs
+	}
 	tree := []*run{r}
-	for _, c := range s.runs[slices.Index(s.runs, r)+1:] {
-		if slices.ContainsFunc(tree, func(p *run) bool { return p.id == c.parent }) {
+	inTree := make([]bool, len(s.runs))
+	inTree[r.index] = true
+	for _, c := range s.runs[r.index+1:] {
+		if inTree[c.parent.index] {
+			inTree[c.index] = true
 			tree = append(tree, c)
 		}
 	}
@@ -371,17 +378,54 @@ func (s *stream) await(ctx context.Context, t *ticket) (model.PublishResult, err
 	return t.res, t.err
 }
 
-func (s *stream) expired(now time.Time, idleTimeout time.Duration) (*run, json.RawMessage) {
-	for _, r := range s.runs {
-		deadline, reason := r.updatedAt.Add(idleTimeout), idleTimeoutPayload
-		if !r.leaseUntil.IsZero() {
-			deadline, reason = r.leaseUntil, workerLostPayload
-		}
-		if !now.Before(deadline) {
-			return r, reason
+func (r *run) expired(now time.Time, idleTimeout time.Duration) bool {
+	if !r.leaseUntil.IsZero() {
+		return !now.Before(r.leaseUntil)
+	}
+	return !now.Before(r.updatedAt.Add(idleTimeout))
+}
+
+func (r *run) failure() model.Entry {
+	reason := idleTimeoutPayload
+	if !r.leaseUntil.IsZero() {
+		reason = workerLostPayload
+	}
+	return model.Entry{Type: model.TypeRunFailed, RunID: r.id, Payload: reason}
+}
+
+func (s *stream) seal(now time.Time, idleTimeout time.Duration) {
+	first := slices.IndexFunc(s.runs, func(r *run) bool { return r.expired(now, idleTimeout) })
+	if first < 0 {
+		return
+	}
+	if first == 0 {
+		root := s.runs[0]
+		s.end(root, root.failure(), now)
+		return
+	}
+
+	// Parents precede children. Group by the first expired ancestor, then
+	// finish each group in start order even when their descendants interleave.
+	type group struct {
+		root        int // zero means the branch is still live
+		descendants []*run
+	}
+	groups := make([]group, len(s.runs))
+	groups[first].root = first
+	for _, r := range s.runs[first+1:] {
+		if root := groups[r.parent.index].root; root != 0 {
+			groups[r.index].root = root
+			groups[root].descendants = append(groups[root].descendants, r)
+		} else if r.expired(now, idleTimeout) {
+			groups[r.index].root = r.index
 		}
 	}
-	return nil, nil
+	for _, r := range s.runs[first:] {
+		if g := &groups[r.index]; g.root == r.index {
+			s.pushEnd(g.descendants, r.failure(), now)
+		}
+	}
+	s.compactRuns()
 }
 
 func (s *stream) log(commands bool) *orderedLog {
@@ -494,9 +538,15 @@ func (s *stream) start(e model.Entry, now time.Time) (uint64, error) {
 	if !s.fits(EntrySize(e)) {
 		return 0, ErrActiveRunQuotaExceeded
 	}
-	r := &run{id: e.RunID, parent: e.ParentRunID, updatedAt: now}
-	if r.parent == "" {
+	r := &run{id: e.RunID, index: len(s.runs), updatedAt: now}
+	if e.ParentRunID == "" {
 		s.state = model.StateRunning
+	} else {
+		if s.subRuns == nil {
+			s.subRuns = make(map[string]*run)
+		}
+		r.parent = s.find(e.ParentRunID)
+		s.subRuns[r.id] = r
 	}
 	s.runs = append(s.runs, r)
 	r.start = s.push(e, now)
@@ -520,18 +570,38 @@ func (s *stream) commit(r *run, e model.Entry, now time.Time) (uint64, error) {
 	return s.push(e, now), nil
 }
 
-func (s *stream) end(r *run, e model.Entry, now time.Time) uint64 {
-	tree := s.subtree(r)
-	for _, c := range slices.Backward(tree[1:]) {
+func (s *stream) pushEnd(descendants []*run, e model.Entry, now time.Time) uint64 {
+	for _, c := range slices.Backward(descendants) {
 		s.push(model.Entry{Type: model.TypeRunInterrupted, RunID: c.id, Payload: parentEndedPayload}, now)
+		delete(s.subRuns, c.id)
 	}
-	seq := s.push(e, now)
-	s.runs = slices.DeleteFunc(s.runs, func(x *run) bool { return slices.Contains(tree, x) })
-	if len(s.runs) == 0 {
-		s.state, _ = model.TerminalState(e.Type)
-		s.lastStart, s.lastEnd, s.lastEndedAt, s.runBytes = r.start, seq, now, 0
-		s.commands.buf, s.commands.head, s.commands.count, s.commands.bytes = nil, 0, 0, 0
+	delete(s.subRuns, e.RunID)
+	return s.push(e, now)
+}
+
+func (s *stream) compactRuns() {
+	keep := s.runs[:1]
+	for _, r := range s.runs[1:] {
+		if s.subRuns[r.id] != nil {
+			r.index = len(keep)
+			keep = append(keep, r)
+		}
 	}
+	clear(s.runs[len(keep):])
+	s.runs = keep
+}
+
+func (s *stream) end(r *run, e model.Entry, now time.Time) uint64 {
+	seq := s.pushEnd(s.subtree(r)[1:], e, now)
+	if r != s.runs[0] {
+		s.compactRuns()
+		return seq
+	}
+	clear(s.runs)
+	s.runs, s.subRuns = s.runs[:0], nil
+	s.state, _ = model.TerminalState(e.Type)
+	s.lastStart, s.lastEnd, s.lastEndedAt, s.runBytes = r.start, seq, now, 0
+	s.commands.buf, s.commands.head, s.commands.count, s.commands.bytes = nil, 0, 0, 0
 	return seq
 }
 
@@ -803,9 +873,7 @@ func (m *MemoryStorage) sealIfExpired(id string, s *stream, idleTimeout time.Dur
 		return
 	}
 	now, before := m.clock(), s.mark()
-	for r, reason := s.expired(now, idleTimeout); r != nil; r, reason = s.expired(now, idleTimeout) {
-		s.end(r, model.Entry{Type: model.TypeRunFailed, RunID: r.id, Payload: reason}, now)
-	}
+	s.seal(now, idleTimeout)
 	m.release(id, s, before, now)
 }
 
