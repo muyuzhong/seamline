@@ -653,6 +653,72 @@ func testSubRunsSealIndependently(t *testing.T, b Backend) {
 	}
 }
 
+func testInterleavedSubRuns(t *testing.T, b Backend) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	clock := newTestClock(now)
+	s := b.open(t, Options{Clock: clock.Now})
+	w := newWriter(t, s, "interleaved")
+	start := func(id, parent string) {
+		t.Helper()
+		if _, err := s.Append(ctx, w.id, subRun(id, parent)); err != nil {
+			t.Fatalf("start %s: %v", id, err)
+		}
+	}
+	start("root", "")
+	start("a", "root")
+	start("b", "root")
+	start("a1", "a")
+	start("live", "root")
+	start("b1", "b")
+	start("a2", "a1")
+	start("live1", "live")
+	for _, id := range []string{"root", "live", "live1"} {
+		if _, err := s.RenewLease(ctx, w.id, id, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.RenewLease(ctx, w.id, "a", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendCommand(ctx, w.id, model.Entry{Type: model.TypeCancel, RunID: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := renderEvents(t, s, w.id, true, 0); !slices.Equal(got, []string{"1 cancel /a", "2 cancel /a1", "3 cancel /a2"}) {
+		t.Fatalf("cancel order: %q", got)
+	}
+
+	clock.Set(now.Add(time.Minute))
+	if err := s.SealExpiredRuns(ctx, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		`9 run_interrupted /a2 {"reason":"parent_ended"}`,
+		`10 run_interrupted /a1 {"reason":"parent_ended"}`,
+		`11 run_failed /a {"reason":"worker_lost"}`,
+		`12 run_interrupted /b1 {"reason":"parent_ended"}`,
+		`13 run_failed /b {"reason":"idle_timeout"}`,
+	}
+	if got := renderEvents(t, s, w.id, false, 8); !slices.Equal(got, want) {
+		t.Fatalf("simultaneous expiry: got %q, want %q", got, want)
+	}
+	start("a1", "live")
+	if got := runTargets(metaOf(t, s, w.id)); !slices.Equal(got, []string{"root", "live", "live1", "a1"}) {
+		t.Fatalf("surviving runs and reused ID: %q", got)
+	}
+	if _, err := s.Append(ctx, w.id, model.Entry{Type: model.TypeRunFinished, RunID: "live"}); err != nil {
+		t.Fatal(err)
+	}
+	want = []string{
+		`15 run_interrupted /a1 {"reason":"parent_ended"}`,
+		`16 run_interrupted /live1 {"reason":"parent_ended"}`,
+		`17 run_finished /live`,
+	}
+	if got := renderEvents(t, s, w.id, false, 14); !slices.Equal(got, want) {
+		t.Fatalf("surviving branch: got %q, want %q", got, want)
+	}
+}
+
 func testSubRunCommandRoutingAndCancelCascade(t *testing.T, b Backend) {
 	ctx := context.Background()
 	s := b.open(t, Options{})

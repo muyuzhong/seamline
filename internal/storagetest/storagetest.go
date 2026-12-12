@@ -35,6 +35,7 @@ func Run(t *testing.T, b Backend) {
 		{"SealExpiredRuns", testSealExpiredRuns},
 		{"SubRunFencingAndBottomUpCascade", testSubRunFencingAndBottomUpCascade},
 		{"SubRunsSealIndependently", testSubRunsSealIndependently},
+		{"InterleavedSubRuns", testInterleavedSubRuns},
 		{"SubRunCommandRoutingAndCancelCascade", testSubRunCommandRoutingAndCancelCascade},
 		{"InterruptPreemptsTheActiveRunInOneCommit", testInterruptPreemptsTheActiveRunInOneCommit},
 		{"ActiveRunIsNeverEvicted", testActiveRunIsNeverEvicted},
