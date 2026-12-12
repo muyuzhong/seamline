@@ -30,7 +30,7 @@ local function load(id)
   M = {}
   for i = 1, #raw, 2 do M[raw[i]] = raw[i + 1] end
   for _, f in ipairs(NUMS) do M[f] = tonumber(M[f]) end
-  S, Q, flags = cjson.decode(M.runs), cjson.decode(M.queue), ''
+  S, Q, flags = cjson.decode(M.runs), cjson.decode(M.queue), {}
   fence()
   return true
 end
@@ -62,6 +62,7 @@ local function holder(iid)
 end
 
 local function subtree(r)
+  if r == S[1] then return S end
   local tree, ids, after = {r}, {[r.id] = true}, false
   for _, c in ipairs(S) do
     if after and ids[c.p] then
@@ -69,7 +70,7 @@ local function subtree(r)
     end
     after = after or c == r
   end
-  return tree
+  return tree, ids
 end
 
 local function esize(e) return #e.pl + #e.ty + #e.r + #e.pr + #e.i + 64 end
@@ -89,7 +90,7 @@ local function put(log, e)
   local top, bytes, size = log .. 't', log .. 'b', esize(e)
   M[top], M[bytes] = M[top] + 1, M[bytes] + size
   redis.call('XADD', K .. log, M[top] .. '-0', 'b', body(e), 't', now, 'n', size)
-  flags = flags .. log
+  flags[#flags + 1] = log
   return M[top], size
 end
 
@@ -100,19 +101,26 @@ local function push(e)
   return seq
 end
 
-local function finish(r, e)
-  local tree = subtree(r)
+local function pushEnd(tree, e)
   for j = #tree, 2, -1 do
     push(entry('run_interrupted', tree[j].id, '{"reason":"parent_ended"}'))
   end
-  local seq, keep = push(e), {}
-  for _, x in ipairs(S) do
-    if not has(tree, x) then keep[#keep + 1] = x end
-  end
-  S = keep
-  if #S == 0 then
+  return push(e)
+end
+
+local function finish(r, e)
+  local tree, ids = subtree(r)
+  local seq = pushEnd(tree, e)
+  if r == S[1] then
+    S = {}
     M.st, M.ls, M.le, M.la, M.rb, M.cb = TERMINAL[e.ty], r.s, seq, now, 0, 0
     redis.call('DEL', K .. 'c')
+  else
+    local keep = {}
+    for _, x in ipairs(S) do
+      if not ids[x.id] then keep[#keep + 1] = x end
+    end
+    S = keep
   end
   return seq
 end
@@ -197,7 +205,7 @@ end
 local function settle(tid, err, seq, dup)
   redis.call('HSET', K .. 'qr', tid, err or ((dup == 1 and '~' or '=') .. seq))
   redis.call('ZADD', K .. 'ix', now + IWIN, 'q' .. tid)
-  flags = flags .. 'q'
+  flags[#flags + 1] = 'q'
 end
 
 local function enqueue(e, tid)
@@ -308,7 +316,7 @@ local function save()
   end
   redis.call(unpack(args))
   score(M.sb, M.hx, M.ta)
-  if flags ~= '' then redis.call('SPUBLISH', B .. 'w:' .. sid, flags) end
+  if #flags > 0 then redis.call('SPUBLISH', B .. 'w:' .. sid, table.concat(flags)) end
 end
 
 local function release()
@@ -335,24 +343,37 @@ local function meta()
   return {'ok', sid, M.ep, M.st, first(K .. 'e', M.et), M.et, first(K .. 'c', M.ct), M.ct, M.ca, M.ua, runs, queued}
 end
 
-local function expired(idle)
-  for _, r in ipairs(S) do
-    if r.u > 0 then
-      if now >= r.u then return r, '{"reason":"worker_lost"}' end
-    elseif now >= r.up + idle then
-      return r, '{"reason":"idle_timeout"}'
-    end
-  end
+local function failure(r)
+  local why = r.u > 0 and '{"reason":"worker_lost"}' or '{"reason":"idle_timeout"}'
+  return entry('run_failed', r.id, why)
 end
 
 local function seal(idle)
-  local r, why = expired(idle)
-  while r do
-    finish(r, entry('run_failed', r.id, why))
-    r, why = expired(idle)
-  end
+  -- Parents precede children. Group by the first expired ancestor so that
+  -- interleaved subtrees still finish separately, in start order.
+  local groups, failures, keep = {}, {}, {}
   M.sb = INF
-  for _, x in ipairs(S) do M.sb = math.min(M.sb, x.u > 0 and x.u or x.up + idle) end
+  for i, r in ipairs(S) do
+    local tree = groups[r.p]
+    local deadline = r.u > 0 and r.u or r.up + idle
+    if tree then
+      tree[#tree + 1] = r
+      groups[r.id] = tree
+    elseif now >= deadline then
+      if i == 1 then
+        finish(r, failure(r))
+        return
+      end
+      tree = {r}
+      groups[r.id] = tree
+      failures[#failures + 1] = tree
+    else
+      keep[#keep + 1] = r
+      M.sb = math.min(M.sb, deadline)
+    end
+  end
+  for _, tree in ipairs(failures) do pushEnd(tree, failure(tree[1])) end
+  S = keep
 end
 
 local function drop()
@@ -374,7 +395,7 @@ local ops = {}
 
 function ops.ensure()
   if not touch() then
-    M, S, Q, flags = {ep = ARGV[X], st = 'idle'}, {}, {}, ''
+    M, S, Q, flags = {ep = ARGV[X], st = 'idle'}, {}, {}, {}
     for _, f in ipairs(NUMS) do M[f] = 0 end
     M.ca, M.ua, M.ta, M.sb, M.hx = now, now, now, INF, INF
     save()
