@@ -5,7 +5,7 @@ GOLANGCI_LINT_VERSION := $(shell tr -d '[:space:]' < .golangci-lint-version 2>/d
 
 .DEFAULT_GOAL := help
 
-.PHONY: help fmt fmt-check vet lint complexity install-lint test test-race build run check clean
+.PHONY: help fmt fmt-check vet lint complexity install-lint test test-race budgets bench-smoke build run check clean
 
 help: ## Show available Makefile targets
 	@echo "Seamline — Resumable AI Stream Broker"
@@ -51,6 +51,12 @@ test: ## Run unit and integration tests
 test-race: ## Run tests with Go race detector enabled (-count=2)
 	$(GO) test -race -count=2 -v ./...
 
+budgets: ## Check allocation, goroutine and memory budgets without -race (sync.Pool drops items under -race)
+	$(GO) test -count=1 -run Budget ./...
+
+bench-smoke: ## Run every benchmark once so none of them rots
+	$(GO) test -run='^$$' -bench=. -benchtime=1x ./...
+
 build: ## Build static seamline and simworker binaries (CGO_ENABLED=0) into ./bin
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 $(GO) build -trimpath -o $(BIN_DIR)/seamline ./cmd/seamline
@@ -59,7 +65,7 @@ build: ## Build static seamline and simworker binaries (CGO_ENABLED=0) into ./bi
 run: ## Start Seamline server on :8080
 	$(GO) run ./cmd/seamline --addr :8080
 
-check: fmt-check vet lint test-race build ## Run mandatory pre-PR verification gate (fmt-check + vet + lint + test-race + build)
+check: fmt-check vet lint test-race budgets bench-smoke build ## Run mandatory pre-PR verification gate (fmt-check + vet + lint + test-race + budgets + bench-smoke + build)
 
 clean: ## Remove compiled ./bin artifacts
 	rm -rf $(BIN_DIR)
