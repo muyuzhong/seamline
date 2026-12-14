@@ -285,9 +285,10 @@ internal/broker/      无状态 broker：请求校验、按游标拉取的订阅
 internal/server/      REST + W3C SSE 传输层、缓冲池、CORS 与错误映射
 internal/e2e/         多实例端到端测试，以及扇出基准与主从切换实验
 invariants_test.go    可执行架构守卫（go 1.23、仅 redisstore 可引入 go-redis、分层包依赖边界、锁顺序与帧安全静态检查）
+budgets_test.go       热路径的分配次数、goroutine 数与内存预算（不开 -race 检查）
 ```
 
-运行完整验证门禁（包含 `gofmt`、`go vet`、`golangci-lint`（`gocognit <= 15`）、`go test -race -count=2 ./...` 以及 `CGO_ENABLED=0` 静态编译）：
+运行完整验证门禁（包含 `gofmt`、`go vet`、`golangci-lint`（`gocognit <= 15`）、`go test -race -count=2 ./...`、不开 `-race` 的分配与内存预算检查、全部基准各跑一次，以及 `CGO_ENABLED=0` 静态编译）：
 
 ```bash
 make check

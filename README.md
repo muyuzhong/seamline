@@ -285,9 +285,10 @@ internal/broker/      Stateless broker: request validation, cursor-pulled stream
 internal/server/      REST + W3C SSE handler, pooled buffers, CORS & error mapping
 internal/e2e/         Multi-instance end-to-end tests plus the fan-out benchmark and failover experiment
 invariants_test.go    Executable architecture checks (go 1.23, go-redis only in redisstore, layered imports, lock hierarchy, wire safety)
+budgets_test.go       Allocation, goroutine and memory budgets of the hot paths (checked without -race)
 ```
 
-Run the full verification gate (`gofmt`, `go vet`, `golangci-lint` with `gocognit <= 15`, `go test -race -count=2 ./...`, and `CGO_ENABLED=0` static builds):
+Run the full verification gate (`gofmt`, `go vet`, `golangci-lint` with `gocognit <= 15`, `go test -race -count=2 ./...`, the allocation and memory budgets without `-race`, one pass of every benchmark, and `CGO_ENABLED=0` static builds):
 
 ```bash
 make check
