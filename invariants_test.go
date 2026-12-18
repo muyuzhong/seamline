@@ -17,46 +17,30 @@ import (
 	"github.com/muyuzhong/seamline/internal/hotwindow"
 )
 
-const (
-	modulePrefix = "github.com/muyuzhong/seamline/"
-	redisModule  = "github.com/redis/go-redis/v9"
-)
+const modulePrefix = "github.com/muyuzhong/seamline/"
 
 func TestGoModAndDependencyBoundary(t *testing.T) {
 	raw, err := os.ReadFile("go.mod")
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
 	}
-	var direct []string
-	hasGo123, inRequire := false, false
+	hasGo123 := false
 	for _, line := range strings.Split(string(raw), "\n") {
 		fields := strings.Fields(line)
 		switch {
 		case len(fields) == 0 || strings.HasPrefix(fields[0], "//"):
-		case inRequire && fields[0] == ")":
-			inRequire = false
-		case inRequire || fields[0] == "require" && len(fields) == 3:
-			if !strings.Contains(line, "// indirect") {
-				direct = append(direct, strings.Join(fields[len(fields)-2:], " "))
-			}
-		case fields[0] == "require":
-			inRequire = true
 		case fields[0] == "go":
 			if len(fields) != 2 || fields[1] != "1.23" {
 				t.Fatalf("go.mod must pin exact 'go 1.23' directive, got %q", line)
 			}
 			hasGo123 = true
-		case fields[0] == "replace" || fields[0] == "toolchain":
+		case fields[0] == "require" || fields[0] == "replace" || fields[0] == "toolchain":
 			t.Fatalf("go.mod must not use %q: %q", fields[0], line)
 		}
 	}
 	if !hasGo123 {
 		t.Fatalf("go.mod missing 'go 1.23' directive")
 	}
-	if want := []string{redisModule + " v9.17.3"}; !slices.Equal(direct, want) {
-		t.Fatalf("go.mod direct requirements = %q, want exactly %q", direct, want)
-	}
-
 	walkGoFiles(t, func(path string, file *ast.File) {
 		for _, imp := range file.Imports {
 			p, uerr := strconv.Unquote(imp.Path.Value)
@@ -67,25 +51,22 @@ func TestGoModAndDependencyBoundary(t *testing.T) {
 			if !strings.Contains(first, ".") || strings.HasPrefix(p, modulePrefix) {
 				continue
 			}
-			if p != redisModule || filepath.ToSlash(filepath.Dir(path)) != "internal/redisstore" {
-				t.Errorf("%s imports %q: only internal/redisstore may leave the standard library, and only for %s", path, p, redisModule)
-			}
+			t.Errorf("%s imports %q: only the standard library and local packages are allowed", path, p)
 		}
 	})
 }
 
 func TestPackageLayerDependencies(t *testing.T) {
 	// Strict directed acyclic layer graph for production code:
-	// model -> hotwindow -> broker -> server; redisstore implements hotwindow.Storage; simworker depends only on model.
+	// model -> hotwindow -> broker -> server; simworker depends only on model.
 	allowed := map[string][]string{
 		"internal/model":       nil,
 		"internal/hotwindow":   {"internal/model"},
 		"internal/broker":      {"internal/model", "internal/hotwindow"},
 		"internal/server":      {"internal/model", "internal/broker"},
 		"internal/storagetest": {"internal/model", "internal/hotwindow"},
-		"internal/redisstore":  {"internal/model", "internal/hotwindow"},
 		"cmd/simworker":        {"internal/model"},
-		"cmd/seamline":         {"internal/hotwindow", "internal/redisstore", "internal/broker", "internal/server"},
+		"cmd/seamline":         {"internal/hotwindow", "internal/broker", "internal/server"},
 	}
 
 	walkGoFiles(t, func(path string, file *ast.File) {
@@ -290,12 +271,7 @@ func brokerMutexCall(call *ast.CallExpr, recv string, mutexFields map[string]boo
 	default:
 		return "", ""
 	}
-	// Handle both b.mu.Lock() and striped b.opLocks[idx].Lock()
-	target := sel.X
-	if idx, ok := target.(*ast.IndexExpr); ok {
-		target = idx.X
-	}
-	fieldSel, ok := target.(*ast.SelectorExpr)
+	fieldSel, ok := sel.X.(*ast.SelectorExpr)
 	if !ok || !mutexFields[fieldSel.Sel.Name] {
 		return "", ""
 	}

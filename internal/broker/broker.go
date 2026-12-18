@@ -1,7 +1,6 @@
 package broker
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -24,7 +23,6 @@ var (
 	ErrActiveRunExists        = hotwindow.ErrActiveRunExists
 	ErrNoActiveRun            = hotwindow.ErrNoActiveRun
 	ErrRunMismatch            = hotwindow.ErrRunMismatch
-	ErrApprovalNotPending     = hotwindow.ErrApprovalNotPending
 	ErrRunNotInterruptible    = hotwindow.ErrRunNotInterruptible
 	ErrBrokerClosed           = errors.New("broker closed")
 )
@@ -32,16 +30,15 @@ var (
 const (
 	DefaultMaxEventBytes        = 256 << 10
 	DefaultActiveRunIdleTimeout = 2 * time.Minute
-	DefaultIdempotencyWindow    = hotwindow.DefaultIdempotencyWindow
 	DefaultLeaseTTL             = 30 * time.Second
 	streamBatch                 = 64
 )
 
 type (
 	Config struct {
-		MaxEventBytes                                                    int
-		SweepInterval, ActiveRunIdleTimeout, IdempotencyWindow, LeaseTTL time.Duration
-		InstanceID                                                       string
+		MaxEventBytes                                 int
+		SweepInterval, ActiveRunIdleTimeout, LeaseTTL time.Duration
+		InstanceID                                    string
 	}
 	Broker struct {
 		store      hotwindow.Storage
@@ -51,7 +48,6 @@ type (
 		closedFlag atomic.Bool
 		life       context.Context
 		stop       context.CancelFunc
-		waiters    sync.WaitGroup
 		sweepWg    sync.WaitGroup
 	}
 	Stream struct {
@@ -77,13 +73,10 @@ func posOr[T int | time.Duration](v, def T) T {
 func randomHex(n int) string { b := make([]byte, n); _, _ = rand.Read(b); return hex.EncodeToString(b) }
 
 func New(store hotwindow.Storage, cfg Config) *Broker {
-	if store == nil {
-		store = hotwindow.NewMemoryStorage()
-	}
 	cfg = Config{
 		MaxEventBytes: posOr(cfg.MaxEventBytes, DefaultMaxEventBytes), SweepInterval: posOr(cfg.SweepInterval, time.Minute),
-		ActiveRunIdleTimeout: posOr(cfg.ActiveRunIdleTimeout, DefaultActiveRunIdleTimeout), IdempotencyWindow: posOr(cfg.IdempotencyWindow, DefaultIdempotencyWindow),
-		LeaseTTL: posOr(cfg.LeaseTTL, DefaultLeaseTTL), InstanceID: cmp.Or(cfg.InstanceID, randomHex(6)),
+		ActiveRunIdleTimeout: posOr(cfg.ActiveRunIdleTimeout, DefaultActiveRunIdleTimeout),
+		LeaseTTL:             posOr(cfg.LeaseTTL, DefaultLeaseTTL), InstanceID: cmp.Or(cfg.InstanceID, randomHex(6)),
 	}
 	life, stop := context.WithCancel(context.Background())
 	b := &Broker{store: store, cfg: cfg, subs: make(map[string][2]int), life: life, stop: stop}
@@ -162,7 +155,7 @@ func (b *Broker) Inspect(ctx context.Context, id string) (model.SessionSnapshot,
 		return model.SessionSnapshot{}, false, err
 	}
 	meta, ok, err := b.store.Stream(ctx, id)
-	return model.SessionSnapshot{Meta: meta, SubscriberCount: b.subCount(id)}, ok && err == nil, err
+	return model.SessionSnapshot{Meta: meta, SubscriberCount: b.subCount(id)}, ok, err
 }
 
 func (b *Broker) ListSessions(ctx context.Context) ([]model.SessionSnapshot, error) {
@@ -195,14 +188,10 @@ func (b *Broker) Heartbeat(ctx context.Context, id string, req model.HeartbeatRe
 	return lease, noRunIfMissing(err)
 }
 
-func (b *Broker) Close() error {
-	b.mu.Lock()
+func (b *Broker) Close() {
 	b.closedFlag.Store(true)
-	b.mu.Unlock()
 	b.stop()
-	b.waiters.Wait()
 	b.sweepWg.Wait()
-	return nil
 }
 
 func (b *Broker) sweepLoop() {
@@ -223,26 +212,17 @@ func (b *Broker) sweepLoop() {
 	}
 }
 
-func validRunPolicy(req model.PublishRequest) bool {
-	return req.RunPolicy == "" || (req.Type == model.TypeRunStarted &&
-		(req.RunPolicy == model.RunPolicyReject ||
-			(req.RunID != "" && (req.RunPolicy == model.RunPolicyInterrupt || req.RunPolicy == model.RunPolicyEnqueue))))
-}
-
-func validRequest(req model.PublishRequest, isCmd bool) bool {
-	switch {
-	case req.Type == "", isCmd && (req.RunPolicy != "" || req.ParentRunID != ""):
-		return false
-	case (req.Type == model.TypeApprovalRequested || req.Type == model.TypeApprovalResolved) && req.InterruptID == "":
-		return false
-	case req.ParentRunID != "" && (req.Type != model.TypeRunStarted || req.RunID == "" || req.RunPolicy != ""):
+func validRequest(req model.PublishRequest, command bool) bool {
+	if req.Type == "" {
 		return false
 	}
-	return validRunPolicy(req)
-}
-
-func hasJSON(raw json.RawMessage) bool {
-	return len(raw) > 0 && (raw[0] > ' ' || len(bytes.TrimSpace(raw)) > 0)
+	if req.RunPolicy == "" {
+		return true
+	}
+	if command || req.Type != model.TypeRunStarted {
+		return false
+	}
+	return req.RunPolicy == model.RunPolicyReject || (req.RunPolicy == model.RunPolicyInterrupt && req.RunID != "")
 }
 
 func (b *Broker) Publish(ctx context.Context, id string, req model.PublishRequest) (model.PublishResult, error) {
@@ -259,9 +239,7 @@ func (b *Broker) OpenCommandStream(ctx context.Context, id string, after model.C
 }
 
 func (b *Broker) publish(ctx context.Context, id string, req model.PublishRequest, isCmd bool) (model.PublishResult, error) {
-	if !hasJSON(req.Payload) {
-		req.Payload = nil
-	} else if !json.Valid(req.Payload) {
+	if len(req.Payload) > 0 && !json.Valid(req.Payload) {
 		return model.PublishResult{}, ErrInvalidInput
 	}
 	if !validRequest(req, isCmd) {
@@ -273,47 +251,15 @@ func (b *Broker) publish(ctx context.Context, id string, req model.PublishReques
 	if err := b.admit(ctx, id); err != nil {
 		return model.PublishResult{}, err
 	}
-	e := model.Entry{
-		Type: req.Type, RunID: req.RunID, ParentRunID: req.ParentRunID, InterruptID: req.InterruptID, RunPolicy: req.RunPolicy,
-		Payload: req.Payload, IdempotencyKey: req.IdempotencyKey, IdempotencyTTL: b.cfg.IdempotencyWindow,
-	}
-	switch {
-	case isCmd:
-		res, err := b.store.AppendCommand(ctx, id, e)
+	if isCmd {
+		res, err := b.store.AppendCommand(ctx, id, req)
 		return res, noRunIfMissing(err)
-	case req.RunPolicy == model.RunPolicyEnqueue:
-		return b.enqueue(ctx, id, e)
-	default:
-		return b.append(ctx, id, e)
 	}
-}
-
-func (b *Broker) append(ctx context.Context, id string, e model.Entry) (model.PublishResult, error) {
-	res, err := b.store.Append(ctx, id, e)
+	res, err := b.store.Append(ctx, id, req)
 	if errors.Is(err, hotwindow.ErrStreamNotFound) {
 		if _, err = b.store.EnsureStream(ctx, id); err == nil {
-			res, err = b.store.Append(ctx, id, e)
+			res, err = b.store.Append(ctx, id, req)
 		}
-	}
-	return res, err
-}
-
-func (b *Broker) enqueue(ctx context.Context, id string, e model.Entry) (model.PublishResult, error) {
-	// Close sets closedFlag under mu before waiting, so no waiter can join once Close waits.
-	b.mu.Lock()
-	if b.closedFlag.Load() {
-		b.mu.Unlock()
-		return model.PublishResult{}, ErrBrokerClosed
-	}
-	b.waiters.Add(1)
-	b.mu.Unlock()
-	defer b.waiters.Done()
-	turn, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer context.AfterFunc(b.life, cancel)()
-	res, err := b.append(turn, id, e)
-	if errors.Is(err, context.Canceled) && ctx.Err() == nil {
-		err = ErrBrokerClosed
 	}
 	return res, err
 }
@@ -357,7 +303,7 @@ func resume(after model.Cursor, w model.Window) (*model.CursorReset, uint64) {
 	}
 	return &model.CursorReset{
 		Reason: reason, RequestedEpoch: after.Epoch, RequestedSeq: after.Seq, CurrentEpoch: w.Epoch,
-		EarliestSeq: min(w.EarliestSeq, w.LatestSeq+1), LatestSeq: w.LatestSeq, ActiveRunStartSeq: w.ActiveRunStartSeq,
+		EarliestSeq: w.EarliestSeq, LatestSeq: w.LatestSeq, ActiveRunStartSeq: w.ActiveRunStartSeq,
 	}, start
 }
 

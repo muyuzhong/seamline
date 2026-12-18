@@ -7,8 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,67 +16,32 @@ import (
 	"github.com/muyuzhong/seamline/internal/broker"
 	"github.com/muyuzhong/seamline/internal/hotwindow"
 	"github.com/muyuzhong/seamline/internal/model"
-	"github.com/muyuzhong/seamline/internal/redisstore"
 	"github.com/muyuzhong/seamline/internal/server"
 )
 
-var prefixes atomic.Int64
-
 type (
-	node struct {
-		url string
-		srv *httptest.Server
-	}
 	reply struct {
-		Epoch string `json:"epoch"`
-		Seq   uint64 `json:"seq"`
-		Code  string `json:"code"`
+		model.PublishResult
+		Code string `json:"code"`
 	}
 	frame struct {
 		id, event, data string
-		at              time.Time
 	}
-	sse struct{ frames chan frame }
+	sse struct {
+		frames chan frame
+		close  func()
+	}
 )
 
-func redisURL(tb testing.TB) (string, bool) {
-	tb.Helper()
-	url := os.Getenv("SEAMLINE_TEST_REDIS_URL")
-	if url == "" {
-		tb.Skip("set SEAMLINE_TEST_REDIS_URL to run the multi-instance tests against Redis or Valkey")
-	}
-	return url, os.Getenv("SEAMLINE_TEST_REDIS_CLUSTER") != ""
-}
-
-func startNodes(tb testing.TB, n int, wrap func(hotwindow.Storage) hotwindow.Storage) []*node {
-	tb.Helper()
-	url, cluster := redisURL(tb)
-	return nodesAt(tb, url, cluster, n, wrap)
-}
-
-func nodesAt(tb testing.TB, url string, cluster bool, n int, wrap func(hotwindow.Storage) hotwindow.Storage) []*node {
-	tb.Helper()
-	prefix := fmt.Sprintf("e2e-%d-%d", time.Now().UnixNano(), prefixes.Add(1))
-	nodes := make([]*node, n)
-	for i := range nodes {
-		s, err := redisstore.Open(url, cluster, redisstore.WithPrefix(prefix))
-		if err != nil {
-			tb.Fatalf("Open(%s): %v", url, err)
-		}
-		var store hotwindow.Storage = s
-		if wrap != nil {
-			store = wrap(s)
-		}
-		b := broker.New(store, broker.Config{InstanceID: fmt.Sprint("node-", i)})
-		srv := httptest.NewServer(server.NewHandler(b, server.Config{KeepaliveInterval: time.Hour}))
-		nodes[i] = &node{url: srv.URL + "/v1/sessions/", srv: srv}
-		tb.Cleanup(func() {
-			_ = b.Close()
-			srv.Close()
-			_ = s.Close()
-		})
-	}
-	return nodes
+func sessionURL(t *testing.T, id string) string {
+	t.Helper()
+	b := broker.New(hotwindow.NewMemoryStorage(), broker.Config{})
+	srv := httptest.NewServer(server.NewHandler(b, server.Config{KeepaliveInterval: time.Hour}))
+	t.Cleanup(func() {
+		b.Close()
+		srv.Close()
+	})
+	return srv.URL + "/v1/sessions/" + id
 }
 
 func send(url, body string) (int, reply, error) {
@@ -88,8 +51,8 @@ func send(url, body string) (int, reply, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	var r reply
-	_ = json.NewDecoder(resp.Body).Decode(&r)
-	return resp.StatusCode, r, nil
+	err = json.NewDecoder(resp.Body).Decode(&r)
+	return resp.StatusCode, r, err
 }
 
 func post(tb testing.TB, url, body string) reply {
@@ -115,14 +78,6 @@ func meta(tb testing.TB, url string) model.SessionMeta {
 	return snap.Meta
 }
 
-func until(d time.Duration, ok func() bool) bool {
-	for deadline := time.Now().Add(d); !ok(); time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			return false
-		}
-	}
-	return true
-}
 func subscribe(tb testing.TB, url, lastID string) *sse {
 	tb.Helper()
 	req, _ := http.NewRequest(http.MethodGet, url, nil)
@@ -133,8 +88,9 @@ func subscribe(tb testing.TB, url, lastID string) *sse {
 	if err != nil || resp.StatusCode != http.StatusOK {
 		tb.Fatalf("GET %s: resp=%v err=%v", url, resp, err)
 	}
-	tb.Cleanup(func() { _ = resp.Body.Close() })
-	s := &sse{frames: make(chan frame, 4096)}
+	closeStream := func() { _ = resp.Body.Close() }
+	tb.Cleanup(closeStream)
+	s := &sse{frames: make(chan frame, 8), close: closeStream}
 	go func() {
 		defer close(s.frames)
 		scan(resp.Body, func(f frame) { s.frames <- f })
@@ -150,7 +106,6 @@ func scan(r io.Reader, emit func(frame)) {
 		line := sc.Text()
 		switch {
 		case line == "" && f.data != "":
-			f.at = time.Now()
 			emit(f)
 			f = frame{}
 		case strings.HasPrefix(line, "id: "):
@@ -179,110 +134,93 @@ func (s *sse) next(tb testing.TB) (frame, model.Event) {
 	return frame{}, model.Event{}
 }
 
-func (s *sse) render(tb testing.TB, n int) []string {
-	tb.Helper()
-	out := make([]string, n)
-	for i := range out {
-		f, ev := s.next(tb)
-		out[i] = fmt.Sprint(ev.Seq, " ", f.event, " ", ev.Type, " ", ev.RunID, " ", string(ev.Payload))
+func TestConcurrentPublishRetry(t *testing.T) {
+	url := sessionURL(t, "retry")
+	var clients [3]*sse
+	for i := range clients {
+		clients[i] = subscribe(t, url+"/stream", "")
 	}
-	return out
-}
-
-func TestNonStickyPublishWithSubRunsAcrossInstances(t *testing.T) {
-	nodes := startNodes(t, 3, nil)
-	id := "sticky"
-	var subs []*sse
-	for _, n := range nodes {
-		subs = append(subs, subscribe(t, n.url+id+"/stream", ""))
-	}
-	for i, body := range []string{
-		`{"type":"run_started","run_id":"root"}`,
-		`{"type":"run_started","run_id":"a","parent_run_id":"root"}`,
-		`{"type":"run_started","run_id":"b","parent_run_id":"a"}`,
-		`{"type":"delta","run_id":"a","payload":1}`,
-		`{"type":"delta","run_id":"b","payload":2}`,
-		`{"type":"delta","run_id":"root","payload":3}`,
-		`{"type":"run_finished","run_id":"root"}`,
-	} {
-		post(t, nodes[i%len(nodes)].url+id+"/events", body)
-	}
-	want := []string{
-		"1  run_started root ", "2  run_started a ", "3  run_started b ", "4  delta a 1", "5  delta b 2", "6  delta root 3",
-		`7  run_interrupted b {"reason":"parent_ended"}`, `8  run_interrupted a {"reason":"parent_ended"}`, "9  run_finished root ",
-	}
-	for i, s := range subs {
-		if got := s.render(t, len(want)); !slices.Equal(got, want) {
-			t.Fatalf("subscriber on node %d saw\n%s\nwant\n%s", i, strings.Join(got, "\n"), strings.Join(want, "\n"))
-		}
-	}
-}
-
-func TestSSEResumesOnAnotherInstance(t *testing.T) {
-	nodes := startNodes(t, 2, nil)
-	id := "drift"
-	first := subscribe(t, nodes[0].url+id+"/stream", "")
-	post(t, nodes[1].url+id+"/events", `{"type":"run_started","run_id":"r"}`)
-	post(t, nodes[1].url+id+"/events", `{"type":"delta","run_id":"r","payload":1}`)
-	first.next(t)
-	last, _ := first.next(t)
-	nodes[0].srv.CloseClientConnections()
-	post(t, nodes[1].url+id+"/events", `{"type":"delta","run_id":"r","payload":2}`)
-	moved := subscribe(t, nodes[1].url+id+"/stream", last.id)
-	post(t, nodes[0].url+id+"/events", `{"type":"delta","run_id":"r","payload":3}`)
-	want := []string{"3  delta r 2", "4  delta r 3"}
-	if got := moved.render(t, len(want)); !slices.Equal(got, want) {
-		t.Fatalf("resume after %s on another instance saw %q, want %q", last.id, got, want)
-	}
-}
-
-func TestApprovalCASAndCancelCascadeAcrossInstances(t *testing.T) {
-	nodes := startNodes(t, 3, nil)
-	id := "control"
-	at := func(i int, path string) string { return nodes[i%len(nodes)].url + id + path }
-	post(t, at(0, "/events"), `{"type":"run_started","run_id":"root"}`)
-	post(t, at(1, "/events"), `{"type":"run_started","run_id":"a","parent_run_id":"root"}`)
-	post(t, at(2, "/events"), `{"type":"run_started","run_id":"b","parent_run_id":"a"}`)
-	post(t, at(0, "/events"), `{"type":"approval_requested","run_id":"b","interrupt_id":"gate"}`)
-
+	start := post(t, url+"/events", `{"type":"run_started","run_id":"r"}`)
 	var wg sync.WaitGroup
-	var mu sync.Mutex
-	statuses := map[string]int{}
-	for i := 0; i < 6; i++ {
+	var committed atomic.Int32
+	for range clients {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			status, r, err := send(at(i, "/commands"), `{"type":"approval_resolved","interrupt_id":"gate","payload":{"by":`+fmt.Sprint(i)+`}}`)
-			mu.Lock()
-			defer mu.Unlock()
-			statuses[fmt.Sprint(status, " ", r.Code, " ", err)]++
+			status, r, err := send(url+"/events", `{"type":"delta","run_id":"r","payload":42,"idempotency_key":"retry"}`)
+			if err != nil || status != 200 || r.Seq != 2 || r.Epoch != start.Epoch {
+				t.Errorf("concurrent retry: status=%d reply=%+v err=%v", status, r, err)
+			} else if !r.Deduplicated {
+				committed.Add(1)
+			}
 		}()
 	}
 	wg.Wait()
-	if len(statuses) != 2 || statuses["200  <nil>"] != 1 || statuses["409 approval_not_pending <nil>"] != 5 {
-		t.Fatalf("six concurrent resolutions across instances must have exactly one winner: %v", statuses)
+	if committed.Load() != 1 {
+		t.Fatalf("a single retry key committed %d times", committed.Load())
 	}
-	runs := []string{"root", "a", "b"}
-	workers := make([]*sse, len(runs))
-	for i := range workers {
-		workers[i] = subscribe(t, at(i, "/commands/stream"), "")
-		if _, ev := workers[i].next(t); ev.Seq != 1 || ev.Type != model.TypeApprovalResolved || ev.RunID != "b" {
-			t.Fatalf("command stream on node %d opened with %+v, want the approval routed to b", i, ev)
-		}
-	}
-	post(t, at(1, "/commands"), `{"type":"cancel"}`)
-	for i, run := range runs {
-		var mine []string
-		for range runs {
-			if _, ev := workers[i].next(t); ev.RunID == run {
-				mine = append(mine, ev.Type)
+	post(t, url+"/events", `{"type":"run_finished","run_id":"r"}`)
+	for i, client := range clients {
+		for j, typ := range []string{"run_started", "delta", "run_finished"} {
+			f, ev := client.next(t)
+			if f.event != "" || ev.Type != typ || ev.Seq != uint64(j+1) || ev.Epoch != start.Epoch || ev.RunID != "r" || (j == 1 && string(ev.Payload) != "42") {
+				t.Fatalf("subscriber %d expected %s at %d, got %+v", i, typ, j+1, f)
 			}
 		}
-		if !slices.Equal(mine, []string{model.TypeCancel}) {
-			t.Fatalf("live worker of %s on node %d got %v, want one cancel", run, i, mine)
-		}
 	}
-	if m := meta(t, at(2, "")); len(m.PendingInterruptIDs) != 0 || len(m.SubRuns) != 2 {
-		t.Fatalf("meta after cross-instance control = %+v", m)
+}
+
+func TestResumableRun(t *testing.T) {
+	url := sessionURL(t, "resume")
+	client := subscribe(t, url+"/stream", "")
+	start := post(t, url+"/events", `{"type":"run_started","run_id":"r"}`)
+	wantFrame := func(s *sse, seq uint64, typ, payload string) string {
+		t.Helper()
+		f, ev := s.next(t)
+		id := fmt.Sprintf("%s:%d", start.Epoch, seq)
+		if f.event != "" || f.id != id || ev.Cursor().String() != id || ev.RunID != "r" || ev.Type != typ || string(ev.Payload) != payload {
+			t.Fatalf("want %s %s %s for r, got %+v", id, typ, payload, f)
+		}
+		return id
+	}
+	wantFrame(client, 1, "run_started", "")
+	post(t, url+"/events", `{"type":"delta","run_id":"r","payload":1}`)
+	last := wantFrame(client, 2, "delta", "1")
+	client.close()
+
+	const chunk = `{"type":"delta","run_id":"r","payload":2,"idempotency_key":"x"}`
+	ack := post(t, url+"/events", chunk)
+	if retry := post(t, url+"/events", chunk); !retry.Deduplicated || retry.Cursor() != ack.Cursor() || ack.Seq != 3 {
+		t.Fatalf("retry allocated a new event: first=%+v retry=%+v", ack, retry)
+	}
+	client = subscribe(t, url+"/stream", last)
+	wantFrame(client, 3, "delta", "2")
+	post(t, url+"/heartbeat", `{"run_id":"r"}`)
+	post(t, url+"/events", `{"type":"delta","run_id":"r","payload":3}`)
+	wantFrame(client, 4, "delta", "3")
+
+	post(t, url+"/commands", `{"type":"steer","payload":{"text":"go"},"idempotency_key":"x"}`)
+	worker := subscribe(t, url+"/commands/stream", "")
+	cmdID := wantFrame(worker, 1, "steer", `{"text":"go"}`)
+	const cancel = `{"type":"cancel","run_id":"r","idempotency_key":"stop"}`
+	post(t, url+"/commands", cancel)
+	wantFrame(worker, 2, "cancel", "")
+	worker.close()
+	wantFrame(subscribe(t, url+"/commands/stream", cmdID), 2, "cancel", "")
+	if m := meta(t, url); m.ActiveRunID != "r" || m.Lease == nil || m.LatestSeq != 4 {
+		t.Fatalf("cancel must leave the worker in control of its run: %+v", m)
+	}
+	post(t, url+"/events", `{"type":"run_interrupted","run_id":"r"}`)
+	wantFrame(client, 5, "run_interrupted", "")
+
+	post(t, url+"/events", `{"type":"run_started","run_id":"next"}`)
+	if retry := post(t, url+"/commands", cancel); !retry.Deduplicated || retry.Seq != 2 || retry.Epoch != start.Epoch {
+		t.Fatalf("retry of a previous run's cancel lost its receipt: %+v", retry)
+	}
+	if status, r, err := send(url+"/events", `{"type":"delta","run_id":"r"}`); err != nil || status != 409 || r.Code != "run_mismatch" {
+		t.Fatalf("stale worker: status=%d reply=%+v err=%v", status, r, err)
+	}
+	if m := meta(t, url); m.LatestSeq != 6 || m.ActiveRunID != "next" || m.Lease != nil || m.CommandEarliestSeq != 3 || m.CommandLatestSeq != 2 {
+		t.Fatalf("new run inherited stale state: %+v", m)
 	}
 }

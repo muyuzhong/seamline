@@ -40,7 +40,6 @@ type (
 		base, session, runID, prompt, text string
 		tools, attempts                    int
 		delay, leaseTTL                    time.Duration
-		approval                           bool
 		policy                             model.RunPolicy
 	}
 	statusError struct {
@@ -56,7 +55,6 @@ type (
 		url, runID string
 		cancel     context.CancelCauseFunc
 		steers     chan string
-		approvals  chan model.Event
 		logger     *slog.Logger
 		cursor     model.Cursor
 	}
@@ -74,19 +72,15 @@ func main() {
 	flag.StringVar(&cfg.runID, "run-id", "", "run ID used in payloads and idempotency keys (auto-generated if empty)")
 	flag.IntVar(&cfg.tools, "tools", 0, "number of parallel tool calls whose JSON arguments stream interleaved with the text")
 	flag.IntVar(&cfg.attempts, "attempts", 3, "attempts per publish; retries reuse the idempotency key")
-	flag.BoolVar(&cfg.approval, "approval", false, "after streaming, wait for an approval_resolved command for every tool call (implies --tools 1)")
 	flag.DurationVar(&cfg.leaseTTL, "lease-ttl", 0, "lease TTL requested by every heartbeat (0 uses the server default)")
-	flag.StringVar(&policy, "run-policy", "", "run_started policy while another run is active: reject (default), interrupt or enqueue")
+	flag.StringVar(&policy, "run-policy", "", "run_started policy while another run is active: reject (default) or interrupt")
 	flag.Parse()
 
 	_, _ = rand.Read(rb[:])
 	cfg.base, cfg.session = strings.TrimRight(strings.TrimSpace(cfg.base), "/"), strings.TrimSpace(cfg.session)
 	cfg.runID, cfg.text = cmp.Or(strings.TrimSpace(cfg.runID), "run_"+hex.EncodeToString(rb[:])), cmp.Or(cfg.text, defaultSimText)
-	cfg.tools, cfg.attempts, cfg.leaseTTL, cfg.policy = max(cfg.tools, 0), max(cfg.attempts, 1), max(cfg.leaseTTL, 0), model.RunPolicy(strings.TrimSpace(policy))
-	if cfg.approval {
-		cfg.tools = max(cfg.tools, 1)
-	}
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	cfg.tools, cfg.leaseTTL, cfg.policy = max(cfg.tools, 0), max(cfg.leaseTTL, 0), model.RunPolicy(strings.TrimSpace(policy))
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	if cfg.session == "" {
 		logger.Error("session ID must not be empty")
 		os.Exit(1)
@@ -112,7 +106,7 @@ func runSimulation(ctx context.Context, cfg simConfig, logger *slog.Logger) (mod
 	runCtx, cancel := context.WithCancelCause(ctx)
 	w := &commandWatcher{
 		url: session + "/commands/stream", runID: cfg.runID, cancel: cancel,
-		steers: make(chan string, 256), approvals: make(chan model.Event, 256), logger: logger,
+		steers: make(chan string, 256), logger: logger,
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -159,10 +153,7 @@ func streamRun(ctx context.Context, pub *publisher, cmds *commandWatcher, cfg si
 			return err
 		}
 	}
-	if !cfg.approval {
-		return nil
-	}
-	return awaitApprovals(ctx, pub, cmds.approvals, toolArgs)
+	return nil
 }
 
 func drainSteers(ctx context.Context, pub *publisher, steers <-chan string) error {
@@ -190,48 +181,8 @@ func publishRound(ctx context.Context, pub *publisher, i int, chunks []string, t
 	return nil
 }
 
-func awaitApprovals(ctx context.Context, pub *publisher, approvals <-chan model.Event, toolArgs [][]string) error {
-	pending := make(map[string]bool, len(toolArgs))
-	for t, parts := range toolArgs {
-		id := fmt.Sprintf("call_%d", t+1)
-		payload := map[string]any{"call_id": id, "name": "search", "args": json.RawMessage(strings.Join(parts, ""))}
-		if _, err := pub.send(ctx, model.PublishRequest{Type: model.TypeApprovalRequested, InterruptID: id}, payload); err != nil {
-			return err
-		}
-		pending[id] = true
-	}
-	for len(pending) > 0 {
-		select {
-		case <-ctx.Done():
-			return errInterrupted
-		case cmd := <-approvals:
-			if !pending[cmd.InterruptID] {
-				continue
-			}
-			delete(pending, cmd.InterruptID)
-			decision := "deny"
-			if jsonField(cmd.Payload, "decision") == "approve" {
-				decision = "approve"
-			}
-			if _, err := pub.publish(ctx, "tool_result", map[string]string{"call_id": cmd.InterruptID, "decision": decision}); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func jsonField(raw json.RawMessage, key string) string {
-	var m map[string]string
-	_ = json.Unmarshal(raw, &m)
-	return m[key]
-}
-
 func chunkRunes(text string, width int) []string {
 	runes := []rune(text)
-	if len(runes) == 0 {
-		return []string{""}
-	}
 	out := make([]string, 0, (len(runes)+width-1)/width)
 	for i := 0; i < len(runes); i += width {
 		out = append(out, string(runes[i:min(i+width, len(runes))]))
@@ -296,13 +247,9 @@ func (p *publisher) send(ctx context.Context, req model.PublishRequest, payload 
 	}
 	p.n++
 	req.RunID, req.Payload, req.IdempotencyKey = p.runID, raw, fmt.Sprintf("%s:%d", p.runID, p.n)
-	client := p.client
-	if req.RunPolicy == model.RunPolicyEnqueue {
-		client = &http.Client{}
-	}
 	for attempt := 1; ; attempt++ {
 		var res model.PublishResult
-		err := postJSON(ctx, client, p.endpoint, req, &res)
+		err := postJSON(ctx, p.client, p.endpoint, req, &res)
 		var se *statusError
 		if err == nil || attempt >= p.attempts || ctx.Err() != nil || (errors.As(err, &se) && se.code < http.StatusInternalServerError) {
 			return res, err
@@ -385,16 +332,12 @@ func (w *commandWatcher) handle(ctx context.Context, data string) {
 	if cmd.Type == model.TypeCancel {
 		w.cancel(errCancelled)
 	} else if cmd.Type == model.TypeSteer {
-		if text := jsonField(cmd.Payload, "text"); text != "" {
+		var steer struct{ Text string }
+		if json.Unmarshal(cmd.Payload, &steer) == nil && steer.Text != "" {
 			select {
-			case w.steers <- text:
+			case w.steers <- steer.Text:
 			case <-ctx.Done():
 			}
-		}
-	} else if cmd.Type == model.TypeApprovalResolved {
-		select {
-		case w.approvals <- cmd:
-		case <-ctx.Done():
 		}
 	}
 }

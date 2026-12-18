@@ -16,25 +16,21 @@ type (
 )
 
 const (
-	StateIdle            SessionState = "idle"
-	StateRunning         SessionState = "running"
-	StateCompleted       SessionState = "completed"
-	StateFailed          SessionState = "failed"
-	StateInterrupted     SessionState = "interrupted"
-	StateWaitingApproval SessionState = "waiting_approval"
+	StateIdle        SessionState = "idle"
+	StateRunning     SessionState = "running"
+	StateCompleted   SessionState = "completed"
+	StateFailed      SessionState = "failed"
+	StateInterrupted SessionState = "interrupted"
 
-	TypeRunStarted        = "run_started"
-	TypeRunFinished       = "run_finished"
-	TypeRunFailed         = "run_failed"
-	TypeRunInterrupted    = "run_interrupted"
-	TypeApprovalRequested = "approval_requested"
-	TypeApprovalResolved  = "approval_resolved"
-	TypeCancel            = "cancel"
-	TypeSteer             = "steer"
+	TypeRunStarted     = "run_started"
+	TypeRunFinished    = "run_finished"
+	TypeRunFailed      = "run_failed"
+	TypeRunInterrupted = "run_interrupted"
+	TypeCancel         = "cancel"
+	TypeSteer          = "steer"
 
 	RunPolicyReject    RunPolicy = "reject"
 	RunPolicyInterrupt RunPolicy = "interrupt"
-	RunPolicyEnqueue   RunPolicy = "enqueue"
 
 	ResetEpochMismatch = "epoch_mismatch"
 	ResetCursorExpired = "cursor_expired"
@@ -49,11 +45,6 @@ var (
 func TerminalState(eventType string) (SessionState, bool) {
 	s, ok := terminalStates[eventType]
 	return s, ok
-}
-
-func IsLifecycleEvent(eventType string) bool {
-	_, term := terminalStates[eventType]
-	return term || eventType == TypeApprovalRequested
 }
 
 type Cursor struct {
@@ -86,27 +77,17 @@ func (e Event) Cursor() Cursor         { return Cursor{Epoch: e.Epoch, Seq: e.Se
 func (r PublishResult) Cursor() Cursor { return Cursor{Epoch: r.Epoch, Seq: r.Seq} }
 
 type (
-	Entry struct {
-		Type, RunID, ParentRunID, InterruptID, IdempotencyKey string
-		RunPolicy                                             RunPolicy
-		Payload                                               json.RawMessage
-		IdempotencyTTL                                        time.Duration
-	}
 	Event struct {
-		Seq         uint64          `json:"seq"`
-		Epoch       string          `json:"epoch"`
-		Type        string          `json:"type"`
-		RunID       string          `json:"run_id,omitempty"`
-		ParentRunID string          `json:"parent_run_id,omitempty"`
-		InterruptID string          `json:"interrupt_id,omitempty"`
-		Payload     json.RawMessage `json:"payload,omitempty"`
-		CreatedAt   time.Time       `json:"created_at"`
+		Seq       uint64          `json:"seq"`
+		Epoch     string          `json:"epoch"`
+		Type      string          `json:"type"`
+		RunID     string          `json:"run_id,omitempty"`
+		Payload   json.RawMessage `json:"payload,omitempty"`
+		CreatedAt time.Time       `json:"created_at"`
 	}
 	PublishRequest struct {
 		Type           string          `json:"type"`
 		RunID          string          `json:"run_id,omitempty"`
-		ParentRunID    string          `json:"parent_run_id,omitempty"`
-		InterruptID    string          `json:"interrupt_id,omitempty"`
 		RunPolicy      RunPolicy       `json:"run_policy,omitempty"`
 		Payload        json.RawMessage `json:"payload,omitempty"`
 		IdempotencyKey string          `json:"idempotency_key,omitempty"`
@@ -137,32 +118,23 @@ type (
 		TTLMs     int64     `json:"ttl_ms"`
 		ExpiresAt time.Time `json:"expires_at"`
 	}
-	SubRun struct {
-		RunID       string `json:"run_id"`
-		ParentRunID string `json:"parent_run_id"`
-		StartSeq    uint64 `json:"start_seq"`
-		Lease       *Lease `json:"lease,omitempty"`
-	}
 	HeartbeatRequest struct {
 		RunID      string `json:"run_id"`
 		LeaseTTLMs int64  `json:"lease_ttl_ms,omitempty"`
 	}
 	SessionMeta struct {
-		SessionID           string       `json:"session_id"`
-		Epoch               string       `json:"epoch"`
-		State               SessionState `json:"state"`
-		EarliestSeq         uint64       `json:"earliest_seq"`
-		LatestSeq           uint64       `json:"latest_seq"`
-		ActiveRunStartSeq   uint64       `json:"active_run_start_seq"`
-		ActiveRunID         string       `json:"active_run_id,omitempty"`
-		PendingInterruptIDs []string     `json:"pending_interrupt_ids,omitempty"`
-		QueuedRunIDs        []string     `json:"queued_run_ids,omitempty"`
-		Lease               *Lease       `json:"lease,omitempty"`
-		SubRuns             []SubRun     `json:"sub_runs,omitempty"`
-		CommandEarliestSeq  uint64       `json:"command_earliest_seq"`
-		CommandLatestSeq    uint64       `json:"command_latest_seq"`
-		CreatedAt           time.Time    `json:"created_at"`
-		UpdatedAt           time.Time    `json:"updated_at"`
+		SessionID          string       `json:"session_id"`
+		Epoch              string       `json:"epoch"`
+		State              SessionState `json:"state"`
+		EarliestSeq        uint64       `json:"earliest_seq"`
+		LatestSeq          uint64       `json:"latest_seq"`
+		ActiveRunStartSeq  uint64       `json:"active_run_start_seq"`
+		ActiveRunID        string       `json:"active_run_id,omitempty"`
+		Lease              *Lease       `json:"lease,omitempty"`
+		CommandEarliestSeq uint64       `json:"command_earliest_seq"`
+		CommandLatestSeq   uint64       `json:"command_latest_seq"`
+		CreatedAt          time.Time    `json:"created_at"`
+		UpdatedAt          time.Time    `json:"updated_at"`
 	}
 	SessionSnapshot struct {
 		Meta            SessionMeta `json:"meta"`

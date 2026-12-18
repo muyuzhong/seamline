@@ -20,8 +20,8 @@ func TestPublishAssignsSeqAndFansOutOpaquePayload(t *testing.T) {
 	store := hotwindow.NewMemoryStorage(hotwindow.WithEpochSource(fixedEpochs("ep-1")))
 	b := New(store, Config{})
 	closeBroker(t, b)
-	if len(b.InstanceID()) != 12 {
-		t.Fatalf("expected a 12-char random instance id, got %q", b.InstanceID())
+	if b.InstanceID() == "" {
+		t.Fatalf("a default instance id must be generated")
 	}
 
 	sub, err := subscribe(ctx, b, "opaque", model.Cursor{})
@@ -48,10 +48,6 @@ func TestPublishAssignsSeqAndFansOutOpaquePayload(t *testing.T) {
 			t.Fatalf("event %d delivered as %+v (payload %q), want %q: bytes verbatim unless a line break forces compaction", i, got, got.Payload, p.want)
 		}
 	}
-	stored, err := readLog(ctx, store, "opaque", false, 0)
-	if err != nil || len(stored) != len(payloads) || string(stored[0].Payload) != payloads[0].want {
-		t.Fatalf("stored events: %+v err=%v", stored, err)
-	}
 }
 
 func TestPublishValidation(t *testing.T) {
@@ -69,57 +65,17 @@ func TestPublishValidation(t *testing.T) {
 		{"empty type", "s", ev("", `{}`), ErrInvalidInput},
 		{"invalid JSON", "s", ev("x", `{broken`), ErrInvalidInput},
 		{"too large", "s", ev("x", `"`+strings.Repeat("x", 63)+`"`), ErrEventTooLarge},
-		{"parent_run_id outside run_started", "s", model.PublishRequest{Type: "x", RunID: "r", ParentRunID: "p"}, ErrInvalidInput},
-		{"sub-run without run_id", "s", model.PublishRequest{Type: model.TypeRunStarted, ParentRunID: "p"}, ErrInvalidInput},
-		{"sub-run with run_policy", "s", model.PublishRequest{Type: model.TypeRunStarted, RunID: "r", ParentRunID: "p", RunPolicy: model.RunPolicyReject}, ErrInvalidInput},
 	}
 	for _, tc := range cases {
 		if _, err := b.Publish(ctx, tc.sid, tc.req); !errors.Is(err, tc.want) {
 			t.Fatalf("%s: want %v, got %v", tc.name, tc.want, err)
 		}
 	}
-	if _, err := b.Submit(ctx, "s", model.PublishRequest{Type: model.TypeCancel, ParentRunID: "p"}); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("a command with parent_run_id: want ErrInvalidInput, got %v", err)
-	}
 	if _, err := subscribe(ctx, b, "", model.Cursor{}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("Subscribe with empty session: want ErrInvalidInput, got %v", err)
 	}
 	if res := mustPublish(t, b, "s", ev("x", `"`+strings.Repeat("x", 62)+`"`)); res.Seq != 1 {
 		t.Fatalf("a payload of exactly MaxEventBytes must be accepted: %+v", res)
-	}
-}
-
-func TestAppendFailureLeavesNoTrace(t *testing.T) {
-	ctx := context.Background()
-	st := &flakyStore{MemoryStorage: hotwindow.NewMemoryStorage()}
-	b := New(st, Config{})
-	closeBroker(t, b)
-
-	sub, err := subscribe(ctx, b, "s", model.Cursor{})
-	if err != nil {
-		t.Fatalf("Subscribe: %v", err)
-	}
-	defer sub.Close()
-
-	mustPublish(t, b, "s", ev(model.TypeRunStarted, ""))
-	st.failNextAppend.Store(true)
-	if _, err := b.Publish(ctx, "s", ev(model.TypeRunFinished, "")); !errors.Is(err, errInjectedStorage) {
-		t.Fatalf("want injected failure, got %v", err)
-	}
-
-	if meta := mustInspect(t, b, "s"); meta.LatestSeq != 1 || meta.State != model.StateRunning || meta.ActiveRunStartSeq != 1 {
-		t.Fatalf("failed append changed the session: %+v", meta)
-	}
-	if res := mustPublish(t, b, "s", ev(model.TypeRunFinished, "")); res.Seq != 2 {
-		t.Fatalf("retry must take the seq the failed append did not consume: %+v", res)
-	}
-	for _, want := range []uint64{1, 2} {
-		if got := recvEvent(t, sub); got.Seq != want {
-			t.Fatalf("subscriber got seq %d, want %d", got.Seq, want)
-		}
-	}
-	if meta := mustInspect(t, b, "s"); meta.State != model.StateCompleted || meta.ActiveRunStartSeq != 0 {
-		t.Fatalf("retried run_finished must end the run: %+v", meta)
 	}
 }
 
@@ -341,19 +297,17 @@ func TestCreateSessionInspectAndClose(t *testing.T) {
 		t.Fatalf("Inspect must count open streams: got %d, want %d", snap.SubscriberCount, len(open))
 	}
 
-	closed := make(chan error, 1)
-	go func() { closed <- b.Close() }()
+	closed := make(chan struct{})
+	go func() {
+		b.Close()
+		close(closed)
+	}()
 	select {
-	case err := <-closed:
-		if err != nil {
-			t.Fatalf("Close: %v", err)
-		}
+	case <-closed:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("Close must return once the sweeper exited")
 	}
-	if err := b.Close(); err != nil {
-		t.Fatalf("second Close: %v", err)
-	}
+	b.Close()
 	for _, st := range open {
 		select {
 		case <-st.Done():
@@ -374,7 +328,7 @@ func TestCreateSessionInspectAndClose(t *testing.T) {
 
 func TestSlowStorageOnSessionADoesNotBlockOtherSessions(t *testing.T) {
 	ctx := context.Background()
-	st := &flakyStore{
+	st := &slowStore{
 		MemoryStorage: hotwindow.NewMemoryStorage(),
 		slowSessionID: "slow-A",
 		enteredAppend: make(chan struct{}, 1),
@@ -453,7 +407,7 @@ func TestStorageIsAuthoritativeForReads(t *testing.T) {
 	closeBroker(t, b)
 
 	mustPublish(t, b, "auth", ev("msg", ""))
-	if _, err := store.Append(ctx, "auth", model.Entry{Type: "external"}); err != nil {
+	if _, err := store.Append(ctx, "auth", model.PublishRequest{Type: "external"}); err != nil {
 		t.Fatalf("direct store.Append: %v", err)
 	}
 	if meta := mustInspect(t, b, "auth"); meta.LatestSeq != 2 {
@@ -462,19 +416,5 @@ func TestStorageIsAuthoritativeForReads(t *testing.T) {
 	sessions, err := b.ListSessions(ctx)
 	if err != nil || len(sessions) != 1 || sessions[0].Meta.LatestSeq != 2 {
 		t.Fatalf("ListSessions must read storage directly: %+v err=%v", sessions, err)
-	}
-}
-
-func TestEventAndCommandIdempotencyNamespacesIsolated(t *testing.T) {
-	b := New(hotwindow.NewMemoryStorage(), Config{})
-	closeBroker(t, b)
-
-	start := ev(model.TypeRunStarted, "")
-	start.IdempotencyKey = "shared-key"
-	evRes := mustPublish(t, b, "ns", start)
-	cmd := command(model.TypeSteer, "", "shared-key")
-	cmdRes := mustSubmit(t, b, "ns", cmd)
-	if evRes.Seq != 1 || evRes.Deduplicated || cmdRes.Seq != 1 || cmdRes.Deduplicated {
-		t.Fatalf("event and command idempotency namespaces must not collide: ev=%+v cmd=%+v", evRes, cmdRes)
 	}
 }

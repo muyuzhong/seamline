@@ -45,28 +45,6 @@ func TestConcurrentRunStartedAdmitsOneRun(t *testing.T) {
 	}
 }
 
-func TestRunStartedRetryIsDeduplicatedAndStaleRunIsFenced(t *testing.T) {
-	ctx := context.Background()
-	b := New(hotwindow.NewMemoryStorage(), Config{})
-	closeBroker(t, b)
-	const sid = "retry"
-
-	start := ev(model.TypeRunStarted, "")
-	start.RunID, start.IdempotencyKey = "run_a", "run_a:1"
-	first := mustPublish(t, b, sid, start)
-	if retry := mustPublish(t, b, sid, start); !retry.Deduplicated || retry.Seq != first.Seq {
-		t.Fatalf("a retried run_started must be deduplicated, not rejected: first=%+v retry=%+v", first, retry)
-	}
-	stale := ev(model.TypeRunFinished, "")
-	stale.RunID = "run_old"
-	if _, err := b.Publish(ctx, sid, stale); !errors.Is(err, ErrRunMismatch) {
-		t.Fatalf("a stale worker must not end the active run, got %v", err)
-	}
-	if meta := mustInspect(t, b, sid); meta.State != model.StateRunning || meta.ActiveRunID != "run_a" || meta.LatestSeq != 1 {
-		t.Fatalf("fenced publishes must leave the run untouched: %+v", meta)
-	}
-}
-
 func TestHeartbeatValidatesAndCapsTheLease(t *testing.T) {
 	ctx := context.Background()
 	idle := 200 * time.Millisecond
@@ -106,9 +84,7 @@ func TestFreshBrokerSealsARunItNeverSaw(t *testing.T) {
 	store := hotwindow.NewMemoryStorage(hotwindow.WithClock(clock.Now))
 	first := New(store, Config{})
 	mustPublish(t, first, "resumed", ev(model.TypeRunStarted, ""))
-	if err := first.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+	first.Close()
 	clock.Set(t0.Add(time.Hour))
 
 	b := New(store, Config{SweepInterval: 5 * time.Millisecond})

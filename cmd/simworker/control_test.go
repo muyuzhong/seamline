@@ -32,7 +32,7 @@ func newSimEnv(t *testing.T, cfg broker.Config) (*broker.Broker, string, *atomic
 		h.ServeHTTP(w, r)
 	}))
 	t.Cleanup(func() {
-		_ = b.Close()
+		b.Close()
 		srv.Close()
 	})
 	return b, srv.URL, partitioned
@@ -128,13 +128,13 @@ func TestWorkerFollowsSteerAndCancel(t *testing.T) {
 
 	done := startWorker(ctx, simConfig{base: url, session: sid, runID: "run_t", prompt: "go", text: strings.Repeat("word ", 400), delay: 10 * time.Millisecond, attempts: 1})
 	nextOfType(t, events, "assistant_delta")
-	submit(t, b, sid, model.PublishRequest{Type: model.TypeSteer, Payload: json.RawMessage(`{"text":"focus on Redis"}`)})
+	submit(t, b, sid, model.PublishRequest{Type: model.TypeSteer, Payload: json.RawMessage(`{"text":"focus on stream recovery"}`)})
 	var steer struct {
 		Content string `json:"content"`
 		Steer   bool   `json:"steer"`
 	}
 	got := nextOfType(t, events, "user_message")
-	if err := json.Unmarshal(got.Payload, &steer); err != nil || steer.Content != "focus on Redis" || !steer.Steer || got.RunID != "run_t" {
+	if err := json.Unmarshal(got.Payload, &steer); err != nil || steer.Content != "focus on stream recovery" || !steer.Steer || got.RunID != "run_t" {
 		t.Fatalf("a steer must become a user_message in the same run: %+v (%s)", got, got.Payload)
 	}
 	nextOfType(t, events, "assistant_delta")
@@ -148,5 +148,43 @@ func TestWorkerFollowsSteerAndCancel(t *testing.T) {
 	}
 	if snap, _, _ := b.Inspect(ctx, sid); snap.Meta.State != model.StateInterrupted {
 		t.Fatalf("session state = %s, want interrupted", snap.Meta.State)
+	}
+}
+
+func TestPartitionedWorkerIsSealedAndFenced(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const testIdleTimeout = 300 * time.Millisecond
+	b, url, partitioned := newSimEnv(t, broker.Config{ActiveRunIdleTimeout: testIdleTimeout, SweepInterval: 5 * time.Millisecond})
+	const sid = "partition"
+	events := subscribeEvents(t, b, sid)
+
+	cfg := streamingWorker(url, sid, "run_t", "", 5)
+	cfg.delay = time.Minute
+	done := startWorker(ctx, cfg)
+	nextOfType(t, events, "assistant_delta")
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if snap, _, _ := b.Inspect(ctx, sid); snap.Meta.Lease != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the worker never leased its run")
+		}
+	}
+	time.Sleep(2 * testIdleTimeout)
+	if snap, _, _ := b.Inspect(ctx, sid); snap.Meta.Lease == nil || snap.Meta.ActiveRunID != "run_t" {
+		t.Fatalf("a heartbeating worker must outlive the idle timeout: %+v", snap.Meta)
+	}
+	partitioned.Store(true)
+	sealed := nextOfType(t, events, model.TypeRunFailed)
+	if sealed.RunID != "run_t" || string(sealed.Payload) != `{"reason":"worker_lost"}` {
+		t.Fatalf("a worker cut off from its heartbeats must be sealed with worker_lost: %+v (%s)", sealed, sealed.Payload)
+	}
+	partitioned.Store(false)
+	if err := waitWorker(t, done); !fenced(err) {
+		t.Fatalf("a worker that lost its lease must stop as fenced, got %v", err)
+	}
+	if snap, _, _ := b.Inspect(ctx, sid); snap.Meta.LatestSeq != sealed.Seq || snap.Meta.State != model.StateFailed {
+		t.Fatalf("a fenced worker must publish nothing after the seal: %+v", snap.Meta)
 	}
 }

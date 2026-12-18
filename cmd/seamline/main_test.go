@@ -17,7 +17,7 @@ import (
 func TestHTTPServerLeavesWriteTimeoutUnset(t *testing.T) {
 	srv := newHTTPServer(":0", http.NewServeMux())
 	if srv.WriteTimeout != 0 {
-		t.Fatalf("WriteTimeout must stay 0 for SSE and enqueued run_started calls, got %v", srv.WriteTimeout)
+		t.Fatalf("WriteTimeout must stay 0 for SSE, got %v", srv.WriteTimeout)
 	}
 	if srv.ReadHeaderTimeout <= 0 {
 		t.Fatalf("ReadHeaderTimeout must be positive, got %v", srv.ReadHeaderTimeout)

@@ -62,7 +62,6 @@ var (
 		{broker.ErrActiveRunExists, http.StatusConflict, "active_run_exists"},
 		{broker.ErrNoActiveRun, http.StatusConflict, "no_active_run"},
 		{broker.ErrRunMismatch, http.StatusConflict, "run_mismatch"},
-		{broker.ErrApprovalNotPending, http.StatusConflict, "approval_not_pending"},
 		{broker.ErrRunNotInterruptible, http.StatusConflict, "run_not_interruptible"},
 		{broker.ErrBrokerClosed, http.StatusServiceUnavailable, "broker_closed"},
 	}
@@ -167,9 +166,6 @@ func streamEndpoint(keepalive time.Duration, open func(context.Context, string, 
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, optional bool, dst any) error {
-	if optional && (r.Body == nil || r.Body == http.NoBody) {
-		return nil
-	}
 	buf, _ := bodyBufPool.Get().(*bytes.Buffer)
 	defer func() {
 		if buf.Cap() <= bodyMaxPoolCap {
@@ -330,7 +326,10 @@ func (s *sseWriter) await(ctx context.Context, st *broker.Stream, wait <-chan st
 // at the end of the read batch, even when the last chunk is small.
 func (s *sseWriter) writeFrames(idPrefix []byte, reset *model.CursorReset, evs []model.RawEvent) (bool, error) {
 	if reset != nil {
-		s.buf, _ = appendControlFrame(s.buf, "cursor_reset", reset)
+		data, _ := json.Marshal(reset)
+		s.buf = append(s.buf, "event: cursor_reset\ndata: "...)
+		s.buf = append(s.buf, data...)
+		s.buf = append(s.buf, "\n\n"...)
 	}
 	n := 0
 	for i := range evs {
@@ -355,18 +354,6 @@ func (s *sseWriter) writeFrames(idPrefix []byte, reset *model.CursorReset, evs [
 		}
 	}
 	return drained, nil
-}
-
-func appendControlFrame(dst []byte, event string, v any) ([]byte, error) {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return dst, err
-	}
-	dst = append(dst, "event: "...)
-	dst = append(dst, event...)
-	dst = append(dst, "\ndata: "...)
-	dst = append(dst, data...)
-	return append(dst, "\n\n"...), nil
 }
 
 func (s *sseWriter) streamError(err error) {

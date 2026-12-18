@@ -34,12 +34,6 @@ func eventJSONSize(ev *Event) int {
 	if ev.RunID != "" {
 		n += len(`,"run_id":""`) + len(ev.RunID)
 	}
-	if ev.ParentRunID != "" {
-		n += len(`,"parent_run_id":""`) + len(ev.ParentRunID)
-	}
-	if ev.InterruptID != "" {
-		n += len(`,"interrupt_id":""`) + len(ev.InterruptID)
-	}
 	if len(ev.Payload) > 0 {
 		n += len(`,"payload":`) + len(ev.Payload)
 	}
@@ -57,14 +51,6 @@ func AppendEventJSON(dst []byte, ev *Event) []byte {
 	if ev.RunID != "" {
 		dst = append(dst, `,"run_id":`...)
 		dst = AppendJSONString(dst, ev.RunID)
-	}
-	if ev.ParentRunID != "" {
-		dst = append(dst, `,"parent_run_id":`...)
-		dst = AppendJSONString(dst, ev.ParentRunID)
-	}
-	if ev.InterruptID != "" {
-		dst = append(dst, `,"interrupt_id":`...)
-		dst = AppendJSONString(dst, ev.InterruptID)
 	}
 	if len(ev.Payload) > 0 {
 		dst = append(dst, `,"payload":`...)

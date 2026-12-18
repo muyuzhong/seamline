@@ -29,7 +29,9 @@ func TestInterruptingWorkerPreemptsTheRunningOne(t *testing.T) {
 	if ended.RunID != "run_a" || string(ended.Payload) != `{"reason":"preempted"}` {
 		t.Fatalf("the running worker's run must end preempted: %+v (%s)", ended, ended.Payload)
 	}
-	for ev := nextOfType(t, events, model.TypeRunStarted); ev.Type != model.TypeRunFinished; ev = recvAny(t, events) {
+	waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer waitCancel()
+	for ev := nextOfType(t, events, model.TypeRunStarted); ev.Type != model.TypeRunFinished; ev = events.next(t, waitCtx) {
 		if ev.RunID != "run_b" {
 			t.Fatalf("nothing of the preempted worker may reach the new run: %+v", ev)
 		}
@@ -40,37 +42,4 @@ func TestInterruptingWorkerPreemptsTheRunningOne(t *testing.T) {
 	if err := waitWorker(t, second); err != nil {
 		t.Fatalf("interrupting worker: %v", err)
 	}
-}
-
-func TestEnqueuedWorkerStartsWhenTheActiveRunEnds(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	b, url, _ := newSimEnv(t, broker.Config{})
-	const sid = "enqueue"
-	events := subscribeEvents(t, b, sid)
-
-	first := startWorker(ctx, streamingWorker(url, sid, "run_a", "", 40))
-	nextOfType(t, events, "assistant_delta")
-	second := startWorker(ctx, streamingWorker(url, sid, "run_b", model.RunPolicyEnqueue, 5))
-
-	finished := nextOfType(t, events, model.TypeRunFinished)
-	started := recvAny(t, events)
-	if finished.RunID != "run_a" || started.Type != model.TypeRunStarted || started.RunID != "run_b" || started.Seq != finished.Seq+1 {
-		t.Fatalf("the queued run must start right after the active one: finished=%+v started=%+v", finished, started)
-	}
-	for _, done := range []<-chan error{first, second} {
-		if err := waitWorker(t, done); err != nil {
-			t.Fatalf("worker: %v", err)
-		}
-	}
-	if done := nextOfType(t, events, model.TypeRunFinished); done.RunID != "run_b" {
-		t.Fatalf("the queued worker must finish its run: %+v", done)
-	}
-}
-
-func recvAny(t *testing.T, f *eventFeed) model.Event {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return f.next(t, ctx)
 }

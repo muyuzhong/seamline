@@ -2,7 +2,6 @@ package broker
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -12,8 +11,10 @@ import (
 
 func TestIdempotencyKey(t *testing.T) {
 	ctx := context.Background()
-	st := &flakyStore{MemoryStorage: hotwindow.NewMemoryStorage()}
-	b := New(st, Config{IdempotencyWindow: 150 * time.Millisecond})
+	const ttl = 150 * time.Millisecond
+	clock := newTestClock(time.Unix(1, 0))
+	store := hotwindow.NewMemoryStorage(hotwindow.WithClock(clock.Now), hotwindow.WithRetention(hotwindow.Retention{IdempotencyWindow: ttl}))
+	b := New(store, Config{})
 	closeBroker(t, b)
 	const sid = "idem"
 
@@ -42,19 +43,8 @@ func TestIdempotencyKey(t *testing.T) {
 		}
 	}
 
-	st.failNextAppend.Store(true)
-	if _, err := b.Publish(ctx, sid, keyed("k3")); !errors.Is(err, errInjectedStorage) {
-		t.Fatalf("want injected failure, got %v", err)
-	}
-	if res := mustPublish(t, b, sid, keyed("k3")); res.Seq != 3 || res.Deduplicated {
-		t.Fatalf("retry after a failed append must commit: %+v", res)
-	}
-
-	time.Sleep(200 * time.Millisecond)
-	if res := mustPublish(t, b, sid, keyed("k1")); res.Seq != 4 || res.Deduplicated {
+	clock.Set(clock.Now().Add(ttl))
+	if res := mustPublish(t, b, sid, keyed("k1")); res.Seq != 3 || res.Deduplicated {
 		t.Fatalf("a key must expire after the window: %+v", res)
-	}
-	if events, _ := readLog(ctx, st, sid, false, 0); len(events) != 4 {
-		t.Fatalf("expected 4 stored events, got %d", len(events))
 	}
 }

@@ -25,7 +25,7 @@ import (
 func BenchmarkPublishSingleSession(b *testing.B) {
 	store := hotwindow.NewMemoryStorage()
 	brk := broker.New(store, broker.Config{})
-	defer func() { _ = brk.Close() }()
+	defer brk.Close()
 	ctx := context.Background()
 	req := model.PublishRequest{Type: "assistant_delta", Payload: json.RawMessage(`{"text":"hello world"}`)}
 	b.ResetTimer()
@@ -39,7 +39,7 @@ func BenchmarkPublishSingleSession(b *testing.B) {
 func BenchmarkPublishParallel32Sessions(b *testing.B) {
 	store := hotwindow.NewMemoryStorage()
 	brk := broker.New(store, broker.Config{})
-	defer func() { _ = brk.Close() }()
+	defer brk.Close()
 	ctx := context.Background()
 	req := model.PublishRequest{Type: "assistant_delta", Payload: json.RawMessage(`{"text":"hello world"}`)}
 	var idGen atomic.Uint64
@@ -63,7 +63,7 @@ func BenchmarkHotwindowAppendEvict(b *testing.B) {
 	if _, err := store.EnsureStream(ctx, "evict"); err != nil {
 		b.Fatal(err)
 	}
-	entry := model.Entry{Type: "assistant_delta", Payload: json.RawMessage(`{"text":"some streaming token chunk payload here"}`)}
+	entry := model.PublishRequest{Type: "assistant_delta", Payload: json.RawMessage(`{"text":"some streaming token chunk payload here"}`)}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if _, err := store.Append(ctx, "evict", entry); err != nil {
@@ -76,7 +76,7 @@ func BenchmarkSSELiveFanout(b *testing.B) {
 	for _, n := range []int{1, 10, 100, 1000} {
 		b.Run(fmt.Sprintf("subs=%d", n), func(b *testing.B) {
 			brk := broker.New(hotwindow.NewMemoryStorage(), broker.Config{})
-			defer func() { _ = brk.Close() }()
+			defer brk.Close()
 			h := server.NewHandler(brk, server.Config{KeepaliveInterval: time.Hour})
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -125,7 +125,7 @@ func BenchmarkSSEReplayLargePayloads(b *testing.B) {
 func benchmarkSSEReplay(b *testing.B, count int, payload json.RawMessage) {
 	store := hotwindow.NewMemoryStorage()
 	brk := broker.New(store, broker.Config{})
-	defer func() { _ = brk.Close() }()
+	defer brk.Close()
 	ctx := context.Background()
 	req := model.PublishRequest{Type: "assistant_delta", Payload: payload}
 	for range count {
@@ -147,7 +147,7 @@ func benchmarkSSEReplay(b *testing.B, count int, payload json.RawMessage) {
 func BenchmarkSSEReplay1000EventsTCP(b *testing.B) {
 	store := hotwindow.NewMemoryStorage()
 	brk := broker.New(store, broker.Config{})
-	defer func() { _ = brk.Close() }()
+	defer brk.Close()
 	ctx := context.Background()
 	req := model.PublishRequest{Type: "assistant_delta", Payload: json.RawMessage(`{"text":"hello world token delta"}`)}
 	for i := 0; i < 1000; i++ {
@@ -190,7 +190,7 @@ func BenchmarkSSEReplay1000EventsTCP(b *testing.B) {
 func BenchmarkHTTPPublish(b *testing.B) {
 	store := hotwindow.NewMemoryStorage()
 	brk := broker.New(store, broker.Config{})
-	defer func() { _ = brk.Close() }()
+	defer brk.Close()
 	ts := httptest.NewServer(server.NewHandler(brk, server.Config{}))
 	defer ts.Close()
 	client := ts.Client()
@@ -210,7 +210,7 @@ func BenchmarkHTTPPublish(b *testing.B) {
 func BenchmarkHTTPPublishParallel32Sessions(b *testing.B) {
 	store := hotwindow.NewMemoryStorage()
 	brk := broker.New(store, broker.Config{})
-	defer func() { _ = brk.Close() }()
+	defer brk.Close()
 	ts := httptest.NewServer(server.NewHandler(brk, server.Config{}))
 	defer ts.Close()
 	tr := &http.Transport{MaxIdleConnsPerHost: 64, MaxConnsPerHost: 64}

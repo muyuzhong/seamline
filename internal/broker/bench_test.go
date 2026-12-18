@@ -13,7 +13,7 @@ import (
 func BenchmarkSweeperSeal10kIdleSessions(b *testing.B) {
 	store := hotwindow.NewMemoryStorage()
 	brk := New(store, Config{SweepInterval: time.Hour})
-	defer func() { _ = brk.Close() }()
+	defer brk.Close()
 	ctx := context.Background()
 	for i := 0; i < 10000; i++ {
 		if _, err := brk.Publish(ctx, fmt.Sprintf("idle-%d", i), model.PublishRequest{Type: "msg"}); err != nil {

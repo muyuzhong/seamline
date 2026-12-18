@@ -3,9 +3,7 @@ package broker
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,11 +13,7 @@ import (
 
 func closeBroker(t *testing.T, b *Broker) {
 	t.Helper()
-	t.Cleanup(func() {
-		if err := b.Close(); err != nil {
-			t.Errorf("Broker.Close failed: %v", err)
-		}
-	})
+	t.Cleanup(b.Close)
 }
 
 func fixedEpochs(epochs ...string) func() string {
@@ -127,15 +121,6 @@ func recvEvent(t *testing.T, sub *testSub) model.Event {
 	return d.event
 }
 
-func readLog(ctx context.Context, s hotwindow.Storage, id string, commands bool, after uint64) ([]model.Event, error) {
-	_, raws, _, err := s.Read(ctx, id, commands, after, 1<<20, nil)
-	out := make([]model.Event, len(raws))
-	for i, raw := range raws {
-		out[i] = decodeEvent(raw)
-	}
-	return out, err
-}
-
 func mustPublish(t *testing.T, b *Broker, sessionID string, req model.PublishRequest) model.PublishResult {
 	t.Helper()
 	res, err := b.Publish(context.Background(), sessionID, req)
@@ -175,38 +160,21 @@ func (c *testClock) Set(t time.Time) {
 	c.now = t
 }
 
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
-var errInjectedStorage = errors.New("injected storage failure")
-
-type flakyStore struct {
+type slowStore struct {
 	*hotwindow.MemoryStorage
-	failNextAppend atomic.Bool
 
 	slowSessionID string
 	enteredAppend chan struct{}
 	releaseAppend chan struct{}
 }
 
-func (f *flakyStore) Append(ctx context.Context, id string, e model.Entry) (model.PublishResult, error) {
-	if f.slowSessionID != "" && id == f.slowSessionID {
+func (s *slowStore) Append(ctx context.Context, id string, e model.PublishRequest) (model.PublishResult, error) {
+	if s.slowSessionID != "" && id == s.slowSessionID {
 		select {
-		case f.enteredAppend <- struct{}{}:
+		case s.enteredAppend <- struct{}{}:
 		default:
 		}
-		<-f.releaseAppend
+		<-s.releaseAppend
 	}
-	if f.failNextAppend.CompareAndSwap(true, false) {
-		return model.PublishResult{}, errInjectedStorage
-	}
-	return f.MemoryStorage.Append(ctx, id, e)
+	return s.MemoryStorage.Append(ctx, id, e)
 }

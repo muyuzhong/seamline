@@ -91,7 +91,7 @@ func TestAllocationBudgets(t *testing.T) {
 	ctx := context.Background()
 	store := hotwindow.NewMemoryStorage()
 	brk := broker.New(store, broker.Config{})
-	defer func() { _ = brk.Close() }()
+	defer brk.Close()
 	h := server.NewHandler(brk, server.Config{KeepaliveInterval: time.Hour})
 
 	body := []byte(`{"type":"assistant_delta","payload":{"text":"hello world token delta"}}`)
@@ -107,7 +107,7 @@ func TestAllocationBudgets(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 1000 {
-		if _, err := capped.Append(ctx, "capped", model.Entry{Type: delta.Type, Payload: delta.Payload}); err != nil {
+		if _, err := capped.Append(ctx, "capped", delta); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -133,7 +133,7 @@ func TestAllocationBudgets(t *testing.T) {
 		{"HTTP publish", 12, func() { rd.Reset(body); h.ServeHTTP(w, post) }},
 		{"heartbeat", 0, func() { _, _ = brk.Heartbeat(ctx, "lease", model.HeartbeatRequest{RunID: "r"}) }},
 		{"seal tick over 1000 idle sessions", 0, func() { _ = store.SealExpiredRuns(ctx, time.Minute) }},
-		{"append at the history byte cap", 1, func() { _, _ = capped.Append(ctx, "capped", model.Entry{Type: delta.Type, Payload: delta.Payload}) }},
+		{"append at the history byte cap", 1, func() { _, _ = capped.Append(ctx, "capped", delta) }},
 		{"SSE replay of 1000 events", 20, func() {
 			rctx, cancel := context.WithCancel(ctx)
 			h.ServeHTTP(newSink(1000, cancel), get.WithContext(rctx))
@@ -166,7 +166,7 @@ func TestMemoryFootprintBudgets(t *testing.T) {
 	}{{"idle SSE connection", 0, 2000}, {"SSE connection idle after replaying 1000 events", 1000, 4550}} {
 		t.Run(tc.name, func(t *testing.T) {
 			brk := broker.New(hotwindow.NewMemoryStorage(), broker.Config{})
-			defer func() { _ = brk.Close() }()
+			defer brk.Close()
 			h := server.NewHandler(brk, server.Config{KeepaliveInterval: time.Hour})
 			publish(t, brk, "s", tc.events, delta)
 			var wg sync.WaitGroup
@@ -209,7 +209,7 @@ func TestMemoryFootprintBudgets(t *testing.T) {
 	}
 	t.Run("idle session with 10 events", func(t *testing.T) {
 		brk := broker.New(hotwindow.NewMemoryStorage(), broker.Config{})
-		defer func() { _ = brk.Close() }()
+		defer brk.Close()
 		const sessions = 10000
 		heap0, _ := liveHeap()
 		for i := range sessions {

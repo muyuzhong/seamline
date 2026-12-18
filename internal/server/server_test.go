@@ -7,10 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -189,7 +187,7 @@ func newTestEnv(t *testing.T, epoch string, bCfg broker.Config, sCfg server.Conf
 	brk := broker.New(store, bCfg)
 	srv := httptest.NewServer(server.NewHandler(brk, sCfg))
 	t.Cleanup(func() {
-		_ = brk.Close()
+		brk.Close()
 		srv.Close()
 	})
 	return brk, srv
@@ -457,6 +455,10 @@ func TestErrorStatusMappingAndRESTEndpoints(t *testing.T) {
 			t.Fatalf("%s: code %q, want %q (%v)", tc.name, out["code"], tc.code, out)
 		}
 	}
+	doPostRaw(t, events, `{"type":"run_started"}`, http.StatusOK)
+	if out := doPostRaw(t, events, `{"type":"run_started","run_id":"r","run_policy":"interrupt"}`, http.StatusConflict); out["code"] != "run_not_interruptible" {
+		t.Fatalf("interrupting an anonymous run: %v", out)
+	}
 
 	_ = doGet(t, api+"/s-err/stream", http.StatusBadRequest, map[string]string{"Last-Event-ID": "not-a-valid-cursor"})
 }
@@ -509,9 +511,9 @@ func TestCommandEndpointsAndResumableCommandStream(t *testing.T) {
 	}
 }
 
-func TestApprovalAndHeartbeatEndpoints(t *testing.T) {
-	_, srv := newTestEnv(t, "epgate", broker.Config{LeaseTTL: 15 * time.Second}, server.Config{KeepaliveInterval: 5 * time.Second})
-	base := srv.URL + "/v1/sessions/gate"
+func TestHeartbeatEndpoint(t *testing.T) {
+	_, srv := newTestEnv(t, "epbeat", broker.Config{LeaseTTL: 15 * time.Second}, server.Config{KeepaliveInterval: 5 * time.Second})
+	base := srv.URL + "/v1/sessions/beat"
 
 	calls := []struct {
 		path, body string
@@ -520,9 +522,6 @@ func TestApprovalAndHeartbeatEndpoints(t *testing.T) {
 	}{
 		{"/heartbeat", `{"run_id":"run_a"}`, http.StatusConflict, "no_active_run"},
 		{"/events", `{"type":"run_started","run_id":"run_a"}`, http.StatusOK, ""},
-		{"/events", `{"type":"approval_requested","run_id":"run_a"}`, http.StatusBadRequest, "invalid_request"},
-		{"/events", `{"type":"approval_requested","run_id":"run_a","interrupt_id":"call_1","payload":{"name":"search"}}`, http.StatusOK, ""},
-		{"/commands", `{"type":"approval_resolved","payload":{}}`, http.StatusBadRequest, "invalid_request"},
 		{"/heartbeat", `{"lease_ttl_ms":1000}`, http.StatusBadRequest, "invalid_request"},
 		{"/heartbeat", `{"run_id":"run_a","lease_ttl_ms":-1}`, http.StatusBadRequest, "invalid_request"},
 		{"/heartbeat", `{"run_id":"run_b"}`, http.StatusConflict, "run_mismatch"},
@@ -537,176 +536,29 @@ func TestApprovalAndHeartbeatEndpoints(t *testing.T) {
 	if lease.TTLMs != 15000 || time.Until(lease.ExpiresAt) <= 0 {
 		t.Fatalf("heartbeat must answer the lease with the server default TTL: %+v", lease)
 	}
-	sc := openSSEStream(t, base+"/stream?after_seq=epgate:1", nil)
-	if f, e := sc.nextEvent(t, 2*time.Second); f.ID != "epgate:2" || e.Type != model.TypeApprovalRequested || e.InterruptID != "call_1" {
-		t.Fatalf("the approval_requested frame must carry interrupt_id: %+v / %+v", f, e)
-	}
 	var snap model.SessionSnapshot
 	doGetJSON(t, base, http.StatusOK, &snap)
-	if m := snap.Meta; m.State != model.StateWaitingApproval || !slices.Equal(m.PendingInterruptIDs, []string{"call_1"}) || m.Lease == nil || m.Lease.TTLMs != 15000 {
-		t.Fatalf("session meta while waiting: %+v", m)
-	}
-
-	tabA := model.PublishRequest{Type: model.TypeApprovalResolved, RunID: "run_a", InterruptID: "call_1", Payload: json.RawMessage(`{"decision":"approve"}`), IdempotencyKey: "tab-a"}
-	tabB := tabA
-	tabB.Payload, tabB.IdempotencyKey = json.RawMessage(`{"decision":"deny"}`), "tab-b"
-	var first, retry model.PublishResult
-	var conflict map[string]string
-	doPostJSON(t, base+"/commands", tabA, http.StatusOK, &first)
-	doPostJSON(t, base+"/commands", tabB, http.StatusConflict, &conflict)
-	doPostJSON(t, base+"/commands", tabA, http.StatusOK, &retry)
-	if conflict["code"] != "approval_not_pending" || !retry.Deduplicated || retry.Seq != first.Seq {
-		t.Fatalf("a second tab must get 409 while a retry is deduplicated: conflict=%v first=%+v retry=%+v", conflict, first, retry)
-	}
-	var resolved model.SessionSnapshot
-	doGetJSON(t, base, http.StatusOK, &resolved)
-	if resolved.Meta.State != model.StateRunning || len(resolved.Meta.PendingInterruptIDs) != 0 {
-		t.Fatalf("the resolved gate must return the run to running: %+v", resolved.Meta)
-	}
-
-	var sub model.PublishResult
-	doPostJSON(t, base+"/events", model.PublishRequest{Type: model.TypeRunStarted, RunID: "sub_1", ParentRunID: "run_a"}, http.StatusOK, &sub)
-	if _, e := sc.nextEvent(t, 2*time.Second); e.Seq != sub.Seq || e.ParentRunID != "run_a" {
-		t.Fatalf("the sub-run's run_started frame must carry parent_run_id: %+v", e)
-	}
-	var tree model.SessionSnapshot
-	doGetJSON(t, base, http.StatusOK, &tree)
-	if subs := tree.Meta.SubRuns; len(subs) != 1 || subs[0] != (model.SubRun{RunID: "sub_1", ParentRunID: "run_a", StartSeq: sub.Seq}) {
-		t.Fatalf("session meta must list the sub-run: %+v", tree.Meta)
+	if m := snap.Meta; m.Lease == nil || m.Lease.TTLMs != 15000 || m.LatestSeq != 1 {
+		t.Fatalf("session meta after heartbeat: %+v", m)
 	}
 }
 
-func waitQueued(t *testing.T, url, runID string) {
-	t.Helper()
-	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		var snap model.SessionSnapshot
-		doGetJSON(t, url, http.StatusOK, &snap)
-		if slices.Contains(snap.Meta.QueuedRunIDs, runID) {
-			return
+func TestApplicationMessagesAreOpaque(t *testing.T) {
+	_, srv := newTestEnv(t, "ep", broker.Config{}, server.Config{})
+	base := srv.URL + "/v1/sessions/tools"
+	doPostRaw(t, base+"/events", `{"type":"run_started","run_id":"r"}`, http.StatusOK)
+	doPostRaw(t, base+"/events", `{"type":"approval_requested","run_id":"r","payload":{"call":"a"}}`, http.StatusOK)
+	doPostRaw(t, base+"/commands", `{"type":"approval_resolved","payload":{"call":"a","decision":"yes"}}`, http.StatusOK)
+	doPostRaw(t, base+"/commands", `{"type":"approval_resolved","payload":{"call":"a","decision":"no"}}`, http.StatusOK)
+	events := openSSEStream(t, base+"/stream?after_seq=ep:1", nil)
+	if _, ev := events.nextEvent(t, 2*time.Second); ev.Type != "approval_requested" || string(ev.Payload) != `{"call":"a"}` {
+		t.Fatalf("application event changed: %+v", ev)
+	}
+	cmds := openSSEStream(t, base+"/commands/stream", nil)
+	for _, want := range []string{`{"call":"a","decision":"yes"}`, `{"call":"a","decision":"no"}`} {
+		if _, ev := cmds.nextEvent(t, 2*time.Second); ev.Type != "approval_resolved" || ev.RunID != "r" || string(ev.Payload) != want {
+			t.Fatalf("application command changed: %+v", ev)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s never showed up in queued_run_ids: %+v", runID, snap.Meta)
-		}
-	}
-}
-
-func waitFor[T comparable](t *testing.T, ch <-chan T, want T) {
-	t.Helper()
-	timeout := time.After(2 * time.Second)
-	for {
-		select {
-		case got := <-ch:
-			if got == want {
-				return
-			}
-		case <-timeout:
-			t.Fatalf("timed out waiting for %v", want)
-		}
-	}
-}
-
-type postReply struct {
-	status int
-	body   string
-	err    error
-}
-
-func postAsync(url, body string) <-chan postReply {
-	ch := make(chan postReply, 1)
-	go func() {
-		resp, err := http.Post(url, "application/json", strings.NewReader(body))
-		if err != nil {
-			ch <- postReply{err: err}
-			return
-		}
-		defer func() {
-			_ = resp.Body.Close()
-		}()
-		raw, err := io.ReadAll(resp.Body)
-		ch <- postReply{status: resp.StatusCode, body: string(raw), err: err}
-	}()
-	return ch
-}
-
-func awaitReply(t *testing.T, ch <-chan postReply, status int, dst any) {
-	t.Helper()
-	select {
-	case r := <-ch:
-		if r.err != nil || r.status != status {
-			t.Fatalf("reply %d (want %d): %s err=%v", r.status, status, r.body, r.err)
-		}
-		if err := json.Unmarshal([]byte(r.body), dst); err != nil {
-			t.Fatalf("decode reply %q: %v", r.body, err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("no reply within 2s")
-	}
-}
-
-func TestRunPoliciesOverHTTPAndEnqueuedClientDisconnect(t *testing.T) {
-	brk := broker.New(hotwindow.NewMemoryStorage(), broker.Config{})
-	closed := make(chan string, 16)
-	srv := httptest.NewUnstartedServer(server.NewHandler(brk, server.Config{}))
-	srv.Config.ConnState = func(c net.Conn, s http.ConnState) {
-		if s == http.StateClosed {
-			select {
-			case closed <- c.RemoteAddr().String():
-			default:
-			}
-		}
-	}
-	srv.Start()
-	t.Cleanup(func() {
-		_ = brk.Close()
-		srv.Close()
-	})
-	legacy, base := srv.URL+"/v1/sessions/legacy", srv.URL+"/v1/sessions/queue"
-
-	doPostRaw(t, legacy+"/events", `{"type":"run_started"}`, http.StatusOK)
-	if out := doPostRaw(t, legacy+"/events", `{"type":"run_started","run_id":"run_x","run_policy":"interrupt"}`, http.StatusConflict); out["code"] != "run_not_interruptible" {
-		t.Fatalf("interrupting an unfenced run: %v", out)
-	}
-	if out := doPostRaw(t, legacy+"/commands", `{"type":"cancel","run_policy":"reject"}`, http.StatusBadRequest); out["code"] != "invalid_request" {
-		t.Fatalf("a command with run_policy: %v", out)
-	}
-
-	doPostRaw(t, base+"/events", `{"type":"run_started","run_id":"run_a"}`, http.StatusOK)
-	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	body := `{"type":"run_started","run_id":"run_b","run_policy":"enqueue"}`
-	if _, err := fmt.Fprintf(conn, "POST /v1/sessions/queue/events HTTP/1.1\r\nHost: seamline\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(body), body); err != nil {
-		t.Fatalf("write request: %v", err)
-	}
-	// The last chunk arrives on its own: a decoder that stops at the end of the JSON value never reads it, so the hang-up would go unnoticed.
-	time.Sleep(50 * time.Millisecond)
-	if _, err := io.WriteString(conn, "0\r\n\r\n"); err != nil {
-		t.Fatalf("write last chunk: %v", err)
-	}
-	waitQueued(t, base, "run_b")
-	_ = conn.Close()
-	waitFor(t, closed, conn.LocalAddr().String())
-
-	enqueueC := `{"type":"run_started","run_id":"run_c","run_policy":"enqueue","idempotency_key":"run_c:1"}`
-	stale := postAsync(base+"/events", enqueueC)
-	waitQueued(t, base, "run_c")
-	retry := postAsync(base+"/events", enqueueC)
-	var superseded map[string]string
-	awaitReply(t, stale, http.StatusConflict, &superseded)
-	if superseded["code"] != "active_run_exists" {
-		t.Fatalf("a superseded attempt still connected must get a 409 body: %v", superseded)
-	}
-	doPostRaw(t, base+"/events", `{"type":"run_finished","run_id":"run_a"}`, http.StatusOK)
-	var started model.PublishResult
-	awaitReply(t, retry, http.StatusOK, &started)
-	if started.Seq != 3 {
-		t.Fatalf("the retry must start in the inherited slot right after the run end: %+v", started)
-	}
-	var snap model.SessionSnapshot
-	doGetJSON(t, base, http.StatusOK, &snap)
-	if snap.Meta.ActiveRunID != "run_c" || snap.Meta.ActiveRunStartSeq != 3 {
-		t.Fatalf("the disconnected client's run must never start: %+v", snap.Meta)
 	}
 }
 
@@ -775,7 +627,7 @@ func TestTerminalStreamFrames(t *testing.T) {
 		brk := broker.New(&evictingStore{MemoryStorage: hotwindow.NewMemoryStorage(), evictedThrough: 2}, broker.Config{})
 		srv := httptest.NewServer(server.NewHandler(brk, server.Config{}))
 		t.Cleanup(func() {
-			_ = brk.Close()
+			brk.Close()
 			srv.Close()
 		})
 		base := srv.URL + "/v1/sessions/gap"
@@ -794,7 +646,7 @@ func TestTerminalStreamFrames(t *testing.T) {
 
 	t.Run("broker closed", func(t *testing.T) {
 		brk, srv := newTestEnv(t, "closing", broker.Config{}, server.Config{KeepaliveInterval: 5 * time.Second})
-		wire := readStreamUntilClosed(t, srv.URL+"/v1/sessions/closing/stream", func() { _ = brk.Close() })
+		wire := readStreamUntilClosed(t, srv.URL+"/v1/sessions/closing/stream", brk.Close)
 		if strings.Contains(wire, "stream_error") {
 			t.Fatalf("a broker shutdown must end the stream without stream_error:\n%s", wire)
 		}
@@ -832,7 +684,7 @@ type canceledErrStore struct {
 	*hotwindow.MemoryStorage
 }
 
-func (s *canceledErrStore) Append(_ context.Context, _ string, _ model.Entry) (model.PublishResult, error) {
+func (s *canceledErrStore) Append(_ context.Context, _ string, _ model.PublishRequest) (model.PublishResult, error) {
 	return model.PublishResult{}, fmt.Errorf("upstream aborted: %w", context.Canceled)
 }
 
@@ -840,7 +692,7 @@ func TestWrappedContextCanceledWritesErrorStatus(t *testing.T) {
 	brk := broker.New(&canceledErrStore{MemoryStorage: hotwindow.NewMemoryStorage()}, broker.Config{})
 	srv := httptest.NewServer(server.NewHandler(brk, server.Config{}))
 	t.Cleanup(func() {
-		_ = brk.Close()
+		brk.Close()
 		srv.Close()
 	})
 	out := doPostRaw(t, srv.URL+"/v1/sessions/c/events", `{"type":"msg"}`, http.StatusInternalServerError)

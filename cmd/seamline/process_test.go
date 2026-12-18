@@ -5,13 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
-	"slices"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -20,21 +18,13 @@ import (
 	"github.com/muyuzhong/seamline/internal/model"
 )
 
-type (
-	proc struct {
-		url  string
-		cmd  *exec.Cmd
-		out  bytes.Buffer
-		done chan struct{}
-		err  error
-	}
-	result struct {
-		status int
-		reply  model.PublishResult
-		code   string
-		err    error
-	}
-)
+type proc struct {
+	url  string
+	cmd  *exec.Cmd
+	out  bytes.Buffer
+	done chan struct{}
+	err  error
+}
 
 func TestMain(m *testing.M) {
 	if os.Getenv("SEAMLINE_TEST_RUN_MAIN") != "" {
@@ -44,23 +34,15 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func spawn(t *testing.T, extra ...string) *proc {
+func spawn(t *testing.T) *proc {
 	t.Helper()
-	url := os.Getenv("SEAMLINE_TEST_REDIS_URL")
-	if url == "" {
-		t.Skip("set SEAMLINE_TEST_REDIS_URL to run the multi-process tests against Redis or Valkey")
-	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("reserve a port: %v", err)
 	}
 	addr := ln.Addr().String()
 	_ = ln.Close()
-	args := append([]string{"--addr", addr, "--redis-url", url}, extra...)
-	if os.Getenv("SEAMLINE_TEST_REDIS_CLUSTER") != "" {
-		args = append(args, "--redis-cluster")
-	}
-	p := &proc{url: "http://" + addr + "/v1/sessions/", cmd: exec.Command(os.Args[0], args...), done: make(chan struct{})}
+	p := &proc{url: "http://" + addr + "/v1/sessions/", cmd: exec.Command(os.Args[0], "--addr", addr), done: make(chan struct{})}
 	p.cmd.Env = append(os.Environ(), "SEAMLINE_TEST_RUN_MAIN=1")
 	p.cmd.Stdout, p.cmd.Stderr = &p.out, &p.out
 	if err := p.cmd.Start(); err != nil {
@@ -108,42 +90,18 @@ func within(t *testing.T, d time.Duration, what string, ok func() bool) {
 	}
 }
 
-func send(url, body string) result {
-	resp, err := http.Post(url, "application/json", strings.NewReader(body))
-	if err != nil {
-		return result{err: err}
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, _ := io.ReadAll(resp.Body)
-	r := result{status: resp.StatusCode}
-	_ = json.Unmarshal(raw, &r.reply)
-	var e struct{ Code string }
-	_ = json.Unmarshal(raw, &e)
-	r.code = e.Code
-	return r
-}
-
 func post(t *testing.T, url, body string) model.PublishResult {
 	t.Helper()
-	r := send(url, body)
-	if r.err != nil || r.status/100 != 2 {
-		t.Fatalf("POST %s %s: %+v", url, body, r)
-	}
-	return r.reply
-}
-
-func meta(t *testing.T, url string) model.SessionMeta {
-	t.Helper()
-	resp, err := http.Get(url)
+	resp, err := http.Post(url, "application/json", strings.NewReader(body))
 	if err != nil {
-		t.Fatalf("GET %s: %v", url, err)
+		t.Fatal(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	var snap model.SessionSnapshot
-	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
-		t.Fatalf("decode %s: %v", url, err)
+	var r model.PublishResult
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST %s %s: status=%d err=%v", url, body, resp.StatusCode, err)
 	}
-	return snap.Meta
+	return r
 }
 
 func stream(t *testing.T, ctx context.Context, url, lastID string) *bufio.Scanner {
@@ -175,99 +133,70 @@ func next(t *testing.T, sc *bufio.Scanner) (string, model.Event) {
 	return "", model.Event{}
 }
 
-func TestSIGTERMDrainsAndWithdrawsQueuedCallers(t *testing.T) {
-	a, b := spawn(t), spawn(t)
-	id := fmt.Sprint("sigterm-", time.Now().UnixNano())
-	post(t, a.url+id+"/events", `{"type":"run_started","run_id":"r1"}`)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func TestSIGTERMDrainsAndRestartResetsCursor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Process.Signal does not support SIGTERM on Windows")
+	}
+	p := spawn(t)
+	const id = "restart"
+	first := post(t, p.url+id+"/events", `{"type":"run_started","run_id":"r1"}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	onB := stream(t, ctx, b.url+id+"/stream", "")
-	lastID, _ := next(t, onB)
-
-	queued := make(chan result, 1)
-	go func() {
-		queued <- send(b.url+id+"/events", `{"type":"run_started","run_id":"r2","run_policy":"enqueue"}`)
-	}()
-	within(t, 5*time.Second, "r2 queued", func() bool { return slices.Equal(meta(t, a.url+id).QueuedRunIDs, []string{"r2"}) })
-	if err := b.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatalf("SIGTERM: %v", err)
+	sc := stream(t, ctx, p.url+id+"/stream", "")
+	lastID, _ := next(t, sc)
+	if lastID != first.Cursor().String() {
+		t.Fatalf("got cursor %q, want %s", lastID, first.Cursor().String())
 	}
-	select {
-	case r := <-queued:
-		if r.status != http.StatusServiceUnavailable || r.code != "broker_closed" {
-			t.Fatalf("queued caller on the draining instance got %+v, want 503 broker_closed", r)
+
+	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	for sc.Scan() {
+	}
+	if ctx.Err() != nil || sc.Err() != nil {
+		t.Fatalf("SSE did not drain cleanly: context=%v scanner=%v", ctx.Err(), sc.Err())
+	}
+	if err := p.exit(t); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+
+	fresh := spawn(t)
+	second := post(t, fresh.url+id+"/events", `{"type":"run_started","run_id":"r2"}`)
+	if second.Seq != 1 || second.Epoch == first.Epoch {
+		t.Fatalf("unexpected cursor after restart: first=%+v second=%+v", first, second)
+	}
+	sc = stream(t, ctx, fresh.url+id+"/stream", lastID)
+	for sc.Scan() {
+		if line := sc.Text(); line != "" && !strings.HasPrefix(line, ":") {
+			break
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("queued caller was not released within 5s of SIGTERM")
 	}
-	if m := meta(t, a.url+id); len(m.QueuedRunIDs) != 0 {
-		t.Fatalf("withdrawn ticket still queued: %v", m.QueuedRunIDs)
+	if sc.Text() != "event: cursor_reset" || !sc.Scan() {
+		t.Fatalf("expected cursor_reset after restart, got %q (%v)", sc.Text(), sc.Err())
 	}
-	for onB.Scan() {
+	var reset model.CursorReset
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(sc.Text(), "data: ")), &reset); err != nil ||
+		reset.Reason != model.ResetEpochMismatch || reset.RequestedEpoch != first.Epoch || reset.CurrentEpoch != second.Epoch {
+		t.Fatalf("invalid cursor reset: %s (%v)", sc.Text(), err)
 	}
-	if ctx.Err() != nil {
-		t.Fatal("SSE on the draining instance did not end")
-	}
-	if err := b.exit(t); err != nil {
-		t.Fatalf("draining instance exited with %v, want 0", err)
-	}
-
-	post(t, a.url+id+"/events", `{"type":"run_finished","run_id":"r1"}`)
-	if m := meta(t, a.url+id); m.ActiveRunID != "" || m.LatestSeq != 2 {
-		t.Fatalf("withdrawn run must never start: %+v", m)
-	}
-	if _, ev := next(t, stream(t, ctx, a.url+id+"/stream", lastID)); ev.Seq != 2 || ev.Type != model.TypeRunFinished {
-		t.Fatalf("resume after %s on the surviving instance got %+v", lastID, ev)
+	if cursor, ev := next(t, sc); cursor != second.Cursor().String() || ev.RunID != "r2" {
+		t.Fatalf("unexpected replay after reset: %s %+v", cursor, ev)
 	}
 }
 
-func TestKilledInstanceLeavesNoStuckSession(t *testing.T) {
-	a, b := spawn(t, "--run-idle-timeout", "2s"), spawn(t, "--run-idle-timeout", "2s")
-	base := fmt.Sprint("kill-", time.Now().UnixNano())
-	ids := []string{base + "-orphan", base + "-retry"}
-	enqueue := `{"type":"run_started","run_id":"r2","run_policy":"enqueue","idempotency_key":"k"}`
-	for _, id := range ids {
-		post(t, a.url+id+"/events", `{"type":"run_started","run_id":"r1"}`)
-		go send(b.url+id+"/events", enqueue)
-		within(t, 5*time.Second, id+" r2 queued", func() bool { return slices.Equal(meta(t, a.url+id).QueuedRunIDs, []string{"r2"}) })
-	}
-	_ = b.cmd.Process.Kill()
-	_ = b.exit(t)
-	for _, id := range ids {
-		if m := meta(t, a.url+id); !slices.Equal(m.QueuedRunIDs, []string{"r2"}) {
-			t.Fatalf("%s: the dead caller's ticket must survive the kill, queued=%v", id, m.QueuedRunIDs)
-		}
-	}
-
-	retried := make(chan result, 1)
-	go func() { retried <- send(a.url+ids[1]+"/events", enqueue) }()
-	for _, id := range ids {
-		post(t, a.url+id+"/events", `{"type":"run_finished","run_id":"r1"}`)
-	}
-	select {
-	case r := <-retried:
-		if r.status/100 != 2 || r.reply.Seq != 3 {
-			t.Fatalf("idempotent retry on the surviving instance got %+v, want the hand-off at seq 3", r)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("idempotent retry was not handed off within 5s")
-	}
-
+func TestLostWorkerIsSealed(t *testing.T) {
+	p := spawn(t)
+	const id = "lost-worker"
+	const start = `{"type":"run_started","run_id":"r","idempotency_key":"r:1"}`
+	first := post(t, p.url+id+"/events", start)
+	post(t, p.url+id+"/heartbeat", `{"run_id":"r","lease_ttl_ms":500}`)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	for _, id := range ids {
-		sc := stream(t, ctx, a.url+id+"/stream", "")
-		var got []string
-		for range 4 {
-			_, ev := next(t, sc)
-			got = append(got, fmt.Sprint(ev.Seq, " ", ev.Type, " ", ev.RunID, " ", string(ev.Payload)))
-		}
-		want := []string{"1 run_started r1 ", "2 run_finished r1 ", "3 run_started r2 ", `4 run_failed r2 {"reason":"idle_timeout"}`}
-		if !slices.Equal(got, want) {
-			t.Fatalf("%s healed as %q, want %q", id, got, want)
-		}
-		if m := meta(t, a.url+id); m.ActiveRunID != "" || len(m.QueuedRunIDs) != 0 {
-			t.Fatalf("%s is still stuck: %+v", id, m)
-		}
+	_, ev := next(t, stream(t, ctx, p.url+id+"/stream", first.Cursor().String()))
+	if ev.Seq != 2 || ev.Type != model.TypeRunFailed || ev.RunID != "r" || string(ev.Payload) != `{"reason":"worker_lost"}` {
+		t.Fatalf("expected worker_lost after lease expiry, got %+v", ev)
+	}
+	if r := post(t, p.url+id+"/events", `{"type":"run_started","run_id":"next"}`); r.Seq != 3 {
+		t.Fatalf("session did not admit the next run: %+v", r)
 	}
 }
